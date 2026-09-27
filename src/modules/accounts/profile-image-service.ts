@@ -1,5 +1,5 @@
 import { storage } from '@/modules/shared/r2'
-import { flownau, extFromMime } from 'nau-storage'
+import { flownau, extFromMime } from '@samuelaure/nau-storage'
 import axios from 'axios'
 
 export async function downloadAndUploadProfileImage(
@@ -9,7 +9,7 @@ export async function downloadAndUploadProfileImage(
   try {
     const response = await axios.get(imageUrl, { responseType: 'arraybuffer' })
     const buffer = Buffer.from(response.data)
-    const contentType: string = response.headers['content-type'] || 'image/jpeg'
+    const contentType: string = (response.headers['content-type'] as string) || 'image/jpeg'
 
     const ext = extFromMime(contentType) || 'jpg'
     const key = flownau.profileAvatar(userId, ext)

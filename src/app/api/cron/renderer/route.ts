@@ -1,80 +1,102 @@
 import { NextResponse } from 'next/server'
 import { prisma } from '@/modules/shared/prisma'
-import { addRenderJob } from '@/modules/renderer/render-queue'
+import { addRenderJob, renderQueue } from '@/modules/renderer/render-queue'
 import { logError, logger } from '@/modules/shared/logger'
 import { validateCronSecret, unauthorizedCronResponse } from '@/modules/shared/nau-auth'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
 
-// Phase 18: user-managed formats never run through the Remotion renderer.
-// They sit in SCHEDULED until the user uploads media (→ RENDERED) or marks as posted.
 const USER_MANAGED_FORMATS = new Set(['head_talk', 'replicate'])
 
-/**
- * GET /api/cron/renderer
- *
- * Phase 18: Advance Render Trigger.
- * Scans for SCHEDULED compositions whose scheduledAt falls within the next 48 hours.
- * - head_talk / replicate with no userUploadedMediaUrl → skipped (awaiting user action).
- * - head_talk / replicate with userUploadedMediaUrl → enqueued as a passthrough job.
- * - All other formats → enqueued for full Remotion render.
- */
+// A render job that has been in RENDERING for longer than this is considered stale.
+const RENDER_TIMEOUT_MS = 15 * 60 * 1000 // 15 minutes
+
 export async function GET(request: Request) {
-  if (!validateCronSecret(request)) {
-    return unauthorizedCronResponse()
-  }
+  if (!validateCronSecret(request)) return unauthorizedCronResponse()
 
   try {
-    const now = new Date()
-    const advanceWindow = new Date(now.getTime() + 48 * 60 * 60 * 1000)
+    const resetResults: Array<{ postId: string; reason: string }> = []
 
-    const scheduled = await prisma.composition.findMany({
-      where: {
-        status: 'SCHEDULED',
-        scheduledAt: { lte: advanceWindow },
-      },
+    // ── Stale-render sweep ────────────────────────────────────────────────────
+    // Posts stuck in RENDERING with no active BullMQ job (failed / lost) get
+    // reset to DRAFT_PENDING so the user can re-approve and retry.
+    const staleThreshold = new Date(Date.now() - RENDER_TIMEOUT_MS)
+    const renderingPosts = await prisma.post.findMany({
+      where: { status: 'RENDERING', updatedAt: { lt: staleThreshold } },
+      select: { id: true, format: true, updatedAt: true },
+    })
+
+    for (const post of renderingPosts) {
+      try {
+        const job = await renderQueue.getJob(`render-${post.id}`)
+        const jobState = job ? await job.getState() : null
+
+        // Active states — job is still legitimately running
+        if (jobState && ['active', 'waiting', 'delayed'].includes(jobState)) {
+          continue
+        }
+
+        // Job is gone, failed, or unknown — reset post so user can retry
+        await prisma.post.update({
+          where: { id: post.id },
+          data: { status: 'DRAFT_PENDING' },
+        })
+        // Clean up the dead render job record if it exists
+        await prisma.renderJob.deleteMany({ where: { postId: post.id } })
+
+        const reason = jobState ?? 'no_job'
+        logger.warn(
+          { postId: post.id, jobState: reason },
+          '[Renderer Cron] Reset stale RENDERING post',
+        )
+        resetResults.push({ postId: post.id, reason })
+      } catch (err) {
+        logError(`[Renderer Cron] Failed to reset stale post ${post.id}`, err)
+      }
+    }
+
+    // ── Safety-net enqueue ────────────────────────────────────────────────────
+    // Catches DRAFT_APPROVED posts that slipped through the event-driven trigger
+    // (e.g. server restart between approval and queue write).
+    const drafts = await prisma.post.findMany({
+      where: { status: 'DRAFT_APPROVED' },
       include: { renderJob: true },
     })
 
-    const results: Array<{ compositionId: string; status: string; jobId?: string }> = []
+    const enqueueResults: Array<{ postId: string; status: string; jobId?: string }> = []
 
-    for (const comp of scheduled) {
-      // Phase 18: skip user-managed formats that have no uploaded media yet.
-      if (USER_MANAGED_FORMATS.has(comp.format) && !comp.userUploadedMediaUrl) {
-        results.push({ compositionId: comp.id, status: 'awaiting_user_media' })
+    for (const post of drafts) {
+      if (USER_MANAGED_FORMATS.has(post.format ?? '') && !post.userUploadedMediaUrl) {
+        enqueueResults.push({ postId: post.id, status: 'awaiting_user_media' })
         continue
       }
 
-      // Skip if already queued or rendering
       if (
-        comp.renderJob &&
-        ['queued', 'rendering', 'uploading', 'done'].includes(comp.renderJob.status)
+        post.renderJob &&
+        ['queued', 'rendering', 'uploading', 'done'].includes(post.renderJob.status)
       ) {
-        results.push({ compositionId: comp.id, status: 'already_queued' })
+        enqueueResults.push({ postId: post.id, status: 'already_queued' })
         continue
       }
 
       try {
-        const jobId = await addRenderJob(comp.id)
-        await prisma.composition.update({
-          where: { id: comp.id },
-          data: { status: 'RENDERING' },
-        })
-        logger.info(
-          `[Renderer Cron] Enqueued ${comp.id} (format=${comp.format}, scheduledAt=${comp.scheduledAt?.toISOString()})`,
-        )
-        results.push({ compositionId: comp.id, status: 'enqueued', jobId })
+        const jobId = await addRenderJob(post.id)
+        await prisma.post.update({ where: { id: post.id }, data: { status: 'RENDERING' } })
+        logger.info(`[Renderer Cron] Enqueued ${post.id} (format=${post.format})`)
+        enqueueResults.push({ postId: post.id, status: 'enqueued', jobId })
       } catch (err) {
-        logError(`[Renderer Cron] Failed to enqueue ${comp.id}`, err)
-        results.push({ compositionId: comp.id, status: 'error' })
+        logError(`[Renderer Cron] Failed to enqueue ${post.id}`, err)
+        enqueueResults.push({ postId: post.id, status: 'error' })
       }
     }
 
     return NextResponse.json({
       message: 'Renderer cron complete',
-      checked: scheduled.length,
-      results,
+      staleReset: resetResults.length,
+      resetDetails: resetResults,
+      checked: drafts.length,
+      results: enqueueResults,
     })
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error)

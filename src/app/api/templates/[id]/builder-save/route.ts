@@ -3,9 +3,10 @@ export const dynamic = 'force-dynamic'
 import { getAuthUser } from '@/lib/auth'
 import { prisma } from '@/modules/shared/prisma'
 import { NextResponse } from 'next/server'
-import { OpenAI } from 'openai'
+import { createLLMClient } from '@samuelaure/nau-llm-client'
 import { getSetting } from '@/modules/shared/settings'
 import { decrypt } from '@/modules/shared/encryption'
+import { reportFlownauUsage } from '@/modules/shared/report-usage'
 
 export async function PUT(req: Request, props: { params: Promise<{ id: string }> }) {
   const user = await getAuthUser()
@@ -22,8 +23,8 @@ export async function PUT(req: Request, props: { params: Promise<{ id: string }>
     const apiKey = keyStr ? decrypt(keyStr) : process.env.OPENAI_API_KEY
     if (!apiKey) throw new Error('Missing OpenAI Key for Compilation')
 
-    const openai = new OpenAI({ apiKey })
-    const compilationRes = await openai.chat.completions.create({
+    const llm = createLLMClient({ provider: 'openai', apiKey })
+    const result = await llm.chatCompletion({
       model: 'gpt-4o',
       messages: [
         {
@@ -35,7 +36,8 @@ export async function PUT(req: Request, props: { params: Promise<{ id: string }>
       ],
     })
 
-    const generatedSystemPrompt = compilationRes.choices[0].message.content || 'No prompt generated'
+    reportFlownauUsage({ operation: 'template_compile', userId: user.id, usage: result.usage })
+    const generatedSystemPrompt = result.content || 'No prompt generated'
 
     const updated = await (prisma.template as any).update({
       where: { id },

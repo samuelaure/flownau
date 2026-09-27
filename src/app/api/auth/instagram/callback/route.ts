@@ -27,6 +27,16 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url)
     const code = searchParams.get('code')
     const error = searchParams.get('error')
+    const stateParam = searchParams.get('state')
+    let brandIdFromState: string | null = null
+    if (stateParam) {
+      try {
+        const decoded = JSON.parse(Buffer.from(stateParam, 'base64url').toString())
+        brandIdFromState = decoded.brandId ?? null
+      } catch {
+        /* legacy plain state — ignore */
+      }
+    }
 
     if (error || !code) {
       console.error('Instagram Auth Error Callback:', error)
@@ -35,7 +45,7 @@ export async function GET(req: NextRequest) {
 
     const appId = process.env.FB_APP_ID
     const appSecret = process.env.FB_APP_SECRET
-    const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'
+    const baseUrl = process.env.NEXT_PUBLIC_FLOWNAU_URL || 'http://localhost:3003'
     const redirectUri = `${baseUrl}/api/auth/instagram/callback`
 
     // 1. Exchange code for short-lived token
@@ -75,19 +85,19 @@ export async function GET(req: NextRequest) {
       return NextResponse.redirect(new URL('/dashboard?error=no_instagram_account', req.url))
     }
 
-    // 4. Resolve workspaceId from the active session context.
-    // Workspace ownership now lives in 9naŭ. The workspaceId is forwarded
-    // via JWT claims once the cross-service SSO propagation is complete.
-    // Until then, read from the env fallback set during account onboarding.
-    const workspaceId =
-      ((user as unknown as Record<string, unknown>).activeWorkspaceId as string) ||
-      process.env.FLOWNAU_DEFAULT_WORKSPACE_ID
+    // 4. Resolve workspaceId from the JWT claims (set by 9naŭ SSO).
+    const workspaceId = (user as unknown as Record<string, unknown>).activeWorkspaceId as
+      | string
+      | undefined
 
     if (!workspaceId) {
-      console.error('No activeWorkspaceId on session for user:', user!.id)
       return NextResponse.redirect(new URL('/dashboard?error=no_workspace', req.url))
     }
-    await prisma.socialAccount.upsert({
+    if (!brandIdFromState) {
+      return NextResponse.redirect(new URL('/dashboard?error=no_brand', req.url))
+    }
+
+    await prisma.socialProfile.upsert({
       where: {
         platform_platformId: {
           platform: 'instagram',
@@ -95,7 +105,8 @@ export async function GET(req: NextRequest) {
         },
       },
       update: {
-        workspaceId, // Transfer to current user's workspace
+        workspaceId,
+        brandId: brandIdFromState,
         accessToken: encrypt(longLivedToken),
         username: igAccount.username,
         expiresAt: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000),
@@ -104,6 +115,7 @@ export async function GET(req: NextRequest) {
       },
       create: {
         workspaceId,
+        brandId: brandIdFromState,
         platform: 'instagram',
         platformId: igAccount.id,
         username: igAccount.username,

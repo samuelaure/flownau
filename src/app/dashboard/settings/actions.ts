@@ -4,6 +4,7 @@ import { prisma } from '@/modules/shared/prisma'
 import { revalidatePath } from 'next/cache'
 import { syncR2Assets } from '@/modules/video/r2-sync-service'
 import { getAuthUser } from '@/lib/auth'
+import { getValidToken } from '@/lib/auth'
 import { z } from 'zod'
 
 const SettingSchema = z.object({
@@ -42,6 +43,23 @@ export async function setSetting(formData: FormData) {
   })
 
   revalidatePath('/dashboard/settings')
+}
+
+export async function generateTelegramLinkToken(): Promise<{ deepLink?: string; error?: string }> {
+  const token = await getValidToken()
+  if (!token) return { error: 'Not authenticated' }
+
+  const nauApiUrl = process.env.NAU_API_URL ?? 'http://9nau-api:3000'
+  const res = await fetch(`${nauApiUrl}/auth/link-token`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    cache: 'no-store',
+  })
+  if (!res.ok) return { error: 'Failed to generate link token' }
+  const { token: linkToken } = (await res.json()) as { token: string }
+
+  const accountsUrl = process.env.NEXT_PUBLIC_ACCOUNTS_URL ?? 'https://accounts.9nau.com'
+  return { deepLink: `${accountsUrl}/telegram/link?token=${linkToken}` }
 }
 
 export async function triggerAssetSync() {

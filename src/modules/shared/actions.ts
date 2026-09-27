@@ -1,11 +1,11 @@
 'use server'
 
 import { prisma } from '@/modules/shared/prisma'
-import { storage } from '@/modules/shared/r2'
+import { storage, keyFromCdnUrl } from '@/modules/shared/r2'
 import { revalidatePath } from 'next/cache'
 import { requireAuth } from '@/lib/auth'
 import { z } from 'zod'
-import { cookies } from 'next/headers'
+import { getValidToken } from '@/lib/auth'
 
 export async function checkAuth() {
   const user = await requireAuth()
@@ -14,8 +14,7 @@ export async function checkAuth() {
 
 /** Fetch the user's workspaces from 9nau-api using the session JWT. */
 export async function getNauWorkspaces() {
-  const cookieStore = await cookies()
-  const token = cookieStore.get('nau_token')?.value
+  const token = await getValidToken()
   if (!token) return []
 
   const nauApiUrl = process.env.NAU_API_URL ?? 'http://9nau-api:3000'
@@ -37,23 +36,23 @@ export async function getNauWorkspaces() {
 export async function getUserPrimaryWorkspace() {
   const { user } = await checkAuth()
   const workspaces = await getNauWorkspaces()
-  const primary = workspaces.find((w) => w.role === 'owner') ?? workspaces[0]
+  const primary = workspaces.find((w) => w.role === 'OWNER') ?? workspaces[0]
   if (!primary) throw new Error('No workspace found for user')
   return { workspaceId: primary.id, user }
 }
 
-export async function checkAccountAccess(accountId: string) {
+export async function checkBrandAccess(brandId: string) {
   const { user } = await checkAuth()
   const workspaces = await getNauWorkspaces()
   const workspaceIds = workspaces.map((w) => w.id)
 
-  const account = await prisma.socialAccount.findFirst({
-    where: { id: accountId, workspaceId: { in: workspaceIds } },
+  const brand = await prisma.brand.findFirst({
+    where: { id: brandId, workspaceId: { in: workspaceIds } },
   })
 
-  if (!account) throw new Error('Forbidden')
+  if (!brand) throw new Error('Forbidden')
 
-  return { account, user }
+  return { brand, user }
 }
 
 const DeleteAssetSchema = z.string().min(1)
@@ -66,13 +65,19 @@ export async function deleteAsset(assetId: string) {
   if (!asset) return
 
   try {
-    await storage.delete(asset.r2Key)
+    const keysToDelete = [asset.r2Key]
+    // Also delete the thumbnail if one was generated alongside this asset
+    if (asset.thumbnailUrl) {
+      const thumbKey = keyFromCdnUrl(asset.thumbnailUrl)
+      if (thumbKey && thumbKey !== asset.r2Key) keysToDelete.push(thumbKey)
+    }
+    await storage.deleteMany(keysToDelete)
   } catch (e) {
     console.error('Failed to delete from R2', e)
   }
 
   await prisma.asset.delete({ where: { id: parsedId } })
 
-  if (asset.accountId) revalidatePath(`/dashboard/accounts/${asset.accountId}`)
+  if (asset.brandId) revalidatePath(`/dashboard/workspace`)
   if (asset.templateId) revalidatePath(`/dashboard/templates/${asset.templateId}`)
 }

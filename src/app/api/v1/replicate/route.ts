@@ -2,14 +2,14 @@ export const dynamic = 'force-dynamic'
 
 import { NextResponse } from 'next/server'
 import { z } from 'zod'
-import { validateServiceKey, unauthorizedResponse } from '@/modules/shared/nau-auth'
+import { validateServiceToken, unauthorizedResponse } from '@/modules/shared/nau-auth'
 import { prisma } from '@/modules/shared/prisma'
 import { logError, logger } from '@/modules/shared/logger'
 import { resolveProvenance } from '@/modules/ideation/provenance'
-import type { Prisma } from '@prisma/client'
+import type { Prisma } from '@/generated/prisma'
 
 const ReplicateRequestSchema = z.object({
-  accountId: z.string().min(1),
+  brandId: z.string().min(1),
   caption: z.string().min(1),
   mediaUrl: z.string().url().optional(),
   mediaType: z.enum(['video', 'image', 'carousel']).default('video'),
@@ -25,7 +25,7 @@ const ReplicateRequestSchema = z.object({
  * Auth: NAU_SERVICE_KEY (x-nau-service-key header)
  */
 export async function POST(req: Request) {
-  if (!validateServiceKey(req)) return unauthorizedResponse()
+  if (!(await validateServiceToken(req))) return unauthorizedResponse()
 
   try {
     const body = await req.json()
@@ -39,7 +39,7 @@ export async function POST(req: Request) {
     }
 
     const {
-      accountId,
+      brandId,
       caption,
       mediaUrl,
       mediaType,
@@ -48,7 +48,7 @@ export async function POST(req: Request) {
       transcription,
     } = parsed.data
 
-    const account = await prisma.socialAccount.findUnique({ where: { id: accountId } })
+    const account = await prisma.socialProfile.findUnique({ where: { id: brandId } })
     if (!account) {
       return NextResponse.json({ error: 'Account not found' }, { status: 404 })
     }
@@ -58,12 +58,9 @@ export async function POST(req: Request) {
     const format = 'replicate'
 
     // Resolve provenance (captured for audit — there's no idea for replicate flow)
-    const provenance = await resolveProvenance(accountId)
+    const provenance = await resolveProvenance(brandId)
 
-    const persona = provenance.brandPersonaId
-      ? await prisma.brandPersona.findUnique({ where: { id: provenance.brandPersonaId } })
-      : null
-    const autoApprovePool = persona?.autoApprovePool ?? false
+    const autoApprovePool = false
 
     const payload: Record<string, unknown> = {
       type: 'replicate',
@@ -73,9 +70,10 @@ export async function POST(req: Request) {
     if (mediaUrl) payload.mediaUrl = mediaUrl
     if (transcription) payload.transcription = transcription
 
-    const composition = await prisma.composition.create({
+    const post = await prisma.post.create({
       data: {
-        accountId,
+        brandId,
+        ideaText: transcription ?? caption.slice(0, 500),
         format,
         source: 'replicate',
         payload: payload as unknown as Prisma.InputJsonValue,
@@ -83,18 +81,14 @@ export async function POST(req: Request) {
         externalPostId: externalPostId ?? null,
         externalPostUrl: externalPostUrl ?? null,
         userUploadedMediaUrl: mediaUrl ?? null,
-        status: autoApprovePool ? 'APPROVED' : 'DRAFT',
-        brandPersonaId: provenance.brandPersonaId,
-        ideasFrameworkId: provenance.ideasFrameworkId,
-        contentPrinciplesId: provenance.contentPrinciplesId,
+        status: autoApprovePool ? 'DRAFT_APPROVED' : 'DRAFT_PENDING',
+        priority: 1,
       },
     })
 
-    logger.info(
-      `[Replicate] Created composition ${composition.id} for account ${accountId} (${format})`,
-    )
+    logger.info(`[Replicate] Created post ${post.id} for account ${brandId} (${format})`)
 
-    return NextResponse.json({ composition }, { status: 201 })
+    return NextResponse.json({ post }, { status: 201 })
   } catch (error) {
     logError('REPLICATE_INGEST_ERROR', error)
     const message = error instanceof Error ? error.message : 'Ingest failed'

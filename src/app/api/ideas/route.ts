@@ -1,23 +1,24 @@
+// TODO: remove when confirmed unused — replaced by /api/posts
 export const dynamic = 'force-dynamic'
 
 import { NextResponse } from 'next/server'
 import { prisma } from '@/modules/shared/prisma'
-import { checkAccountAccess } from '@/modules/shared/actions'
-import { resolveProvenance } from '@/modules/ideation/provenance'
+import { checkBrandAccessForRoute } from '@/lib/auth'
 
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url)
-    const accountId = searchParams.get('accountId')
+    const brandId = searchParams.get('brandId')
 
-    if (!accountId) {
-      return NextResponse.json({ error: 'Missing accountId' }, { status: 400 })
+    if (!brandId) {
+      return NextResponse.json({ error: 'Missing brandId' }, { status: 400 })
     }
 
-    await checkAccountAccess(accountId)
+    const denied = await checkBrandAccessForRoute(brandId)
+    if (denied) return denied
 
-    const ideas = await prisma.contentIdea.findMany({
-      where: { accountId },
+    const ideas = await prisma.post.findMany({
+      where: { brandId, status: { in: ['IDEA_PENDING', 'IDEA_APPROVED'] } },
       orderBy: { createdAt: 'desc' },
     })
 
@@ -31,31 +32,26 @@ export async function GET(req: Request) {
 export async function POST(req: Request) {
   try {
     const body = await req.json()
-    const { accountId, ideaText, source, status, format } = body
+    const { brandId, ideaText, source, status, format } = body
 
-    if (!accountId || !ideaText) {
-      return NextResponse.json({ error: 'Missing accountId or ideaText' }, { status: 400 })
+    if (!brandId || !ideaText) {
+      return NextResponse.json({ error: 'Missing brandId or ideaText' }, { status: 400 })
     }
 
-    await checkAccountAccess(accountId)
+    const denied2 = await checkBrandAccessForRoute(brandId)
+    if (denied2) return denied2
 
     let priority = 3
     if (source === 'captured') priority = 1
     if (source === 'manual') priority = 2
 
-    const provenance = await resolveProvenance(accountId)
-
-    const idea = await prisma.contentIdea.create({
+    const idea = await prisma.post.create({
       data: {
-        accountId,
+        brandId,
         ideaText,
-        format: format ?? null,
         source: source || 'manual',
-        status: status || 'PENDING',
+        status: status || 'IDEA_PENDING',
         priority,
-        brandPersonaId: provenance.brandPersonaId,
-        ideasFrameworkId: provenance.ideasFrameworkId,
-        contentPrinciplesId: provenance.contentPrinciplesId,
       },
     })
 

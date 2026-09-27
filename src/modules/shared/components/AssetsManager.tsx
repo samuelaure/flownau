@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import axios from 'axios'
 import NextImage from 'next/image'
 import { useDropzone } from 'react-dropzone'
@@ -14,20 +14,50 @@ import {
   ChevronRight,
   Home,
   Sparkles,
-  Link as LinkIcon,
-  Unlink,
   Trash2,
+  RotateCcw,
+  CheckCircle2,
+  Clock,
+  AlertTriangle,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { deleteAsset } from '@/modules/shared/actions'
 import ActionMenu from '@/modules/shared/components/ActionMenu'
-import Modal from '@/modules/shared/components/Modal'
-import R2FolderBrowser from '@/modules/shared/components/R2FolderBrowser'
 import { Asset } from '@/types/video-schema'
+
+// ─── Upload singleton — survives tab navigation ───────────────────────────────
+// Component state is lost on unmount. This module-level object keeps the active
+// upload alive so that when the user returns to the Assets tab, progress resumes.
+
+const TOAST_ID = 'asset-upload-progress'
+
+interface UploadSnapshot {
+  uploading: boolean
+  progress: string
+  currentFileIndex: number
+  totalFiles: number
+  uploadPercentage: number
+}
+
+let _upload: UploadSnapshot = {
+  uploading: false,
+  progress: '',
+  currentFileIndex: 0,
+  totalFiles: 0,
+  uploadPercentage: 0,
+}
+const _listeners = new Set<() => void>()
+
+function setUpload(patch: Partial<UploadSnapshot>) {
+  _upload = { ..._upload, ...patch }
+  _listeners.forEach((fn) => fn())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 interface AssetsManagerProps {
   ownerId: string
-  ownerType: 'account' | 'template'
+  ownerType: 'brand' | 'template'
   assets: Asset[]
   basePath?: string
 }
@@ -35,19 +65,79 @@ interface AssetsManagerProps {
 export default function AssetsManager({
   ownerId,
   ownerType,
-  assets,
+  assets: initialAssets,
   basePath,
 }: AssetsManagerProps) {
-  const [uploading, setUploading] = useState<boolean>(false)
-  const [progress, setProgress] = useState<string>('')
-  const [currentFileIndex, setCurrentFileIndex] = useState(0)
-  const [totalFiles, setTotalFiles] = useState(0)
-  const [uploadPercentage, setUploadPercentage] = useState(0)
+  // Mirror the module-level singleton into component state so the UI re-renders
+  const [uploadSnap, setUploadSnap] = useState<UploadSnapshot>(() => ({ ..._upload }))
+  const { uploading, progress, currentFileIndex, totalFiles, uploadPercentage } = uploadSnap
+
+  // Re-sync whenever another instance (or this one) updates the singleton
+  useEffect(() => {
+    const sync = () => setUploadSnap({ ..._upload })
+    _listeners.add(sync)
+    sync()
+    return () => {
+      _listeners.delete(sync)
+    }
+  }, [])
+
+  // Live asset state — poll while any asset is pending/processing
+  const [assets, setAssets] = useState<Asset[]>(initialAssets)
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  const needsPoll = assets.some(
+    (a) => a.optimizationStatus === 'pending' || a.optimizationStatus === 'processing',
+  )
+
+  useEffect(() => {
+    if (ownerType !== 'brand') return
+    if (!needsPoll) {
+      if (pollRef.current) {
+        clearInterval(pollRef.current)
+        pollRef.current = null
+      }
+      return
+    }
+    if (pollRef.current) return
+    pollRef.current = setInterval(async () => {
+      try {
+        const res = await axios.get(`/api/protected/assets?brandId=${ownerId}`)
+        setAssets(res.data.assets)
+      } catch {}
+    }, 3000)
+    return () => {
+      if (pollRef.current) {
+        clearInterval(pollRef.current)
+        pollRef.current = null
+      }
+    }
+  }, [needsPoll, ownerId, ownerType])
+
   const [currentPath, setCurrentPath] = useState<string[]>([])
-  const [isLinkModalOpen, setIsLinkModalOpen] = useState(false)
-  const [linking, setLinking] = useState(false)
-  const [unlinking, setUnlinking] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [optimizingAll, setOptimizingAll] = useState(false)
+
+  const pendingCount = assets.filter((a) => a.optimizationStatus !== 'done').length
+
+  const handleOptimizeAll = async () => {
+    if (pendingCount === 0) return
+    setOptimizingAll(true)
+    try {
+      const res = await axios.post(`/api/protected/upload/retry-all?brandId=${ownerId}`)
+      const { queued } = res.data
+      setAssets((prev) =>
+        prev.map((a) =>
+          a.optimizationStatus !== 'done' ? { ...a, optimizationStatus: 'pending' } : a,
+        ),
+      )
+      toast.success(`${queued} asset${queued !== 1 ? 's' : ''} queued for optimization`)
+    } catch {
+      toast.error('Failed to queue optimization')
+    } finally {
+      setOptimizingAll(false)
+    }
+  }
 
   const toggleSelect = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -79,47 +169,50 @@ export default function AssetsManager({
   const onDrop = useCallback(
     async (acceptedFiles: File[]) => {
       if (!acceptedFiles?.length) return
-      setUploading(true)
-      setTotalFiles(acceptedFiles.length)
+
+      setUpload({
+        uploading: true,
+        totalFiles: acceptedFiles.length,
+        currentFileIndex: 0,
+        uploadPercentage: 0,
+        progress: '',
+      })
+      toast.loading(`Uploading 1 of ${acceptedFiles.length}…`, { id: TOAST_ID, duration: Infinity })
 
       try {
         for (let i = 0; i < acceptedFiles.length; i++) {
           const file = acceptedFiles[i]
-          setCurrentFileIndex(i)
-          setUploadPercentage(0)
-
-          setProgress(`Hashing ${file.name}...`)
+          setUpload({ currentFileIndex: i, uploadPercentage: 0, progress: `Hashing ${file.name}…` })
+          toast.loading(`Uploading ${i + 1} of ${acceptedFiles.length} — hashing…`, {
+            id: TOAST_ID,
+            duration: Infinity,
+          })
 
           const buffer = await file.arrayBuffer()
           const hashBuffer = await crypto.subtle.digest('SHA-256', buffer)
-          const hashArray = Array.from(new Uint8Array(hashBuffer))
-          const hash = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('')
+          const hash = Array.from(new Uint8Array(hashBuffer))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('')
 
-          setProgress(`Uploading ${file.name}...`)
-
-          const formData = new FormData()
-          formData.append('file', file)
-          formData.append('hash', hash)
-
-          if (ownerType === 'account') {
-            formData.append('accountId', ownerId)
-          } else {
-            formData.append('templateId', ownerId)
+          // Step 1: get a presigned URL (lightweight JSON request — no file bytes through server)
+          let presignData: {
+            assetId: string
+            uploadUrl: string
+            cdnUrl: string
+            r2Key: string
+            ext: string
+            type: string
+            contextAccountId: string | null
           }
-
           try {
-            await axios.post('/api/protected/upload', formData, {
-              onUploadProgress: (progressEvent) => {
-                const total = progressEvent.total || 0
-                if (total > 0) {
-                  const percent = Math.round((progressEvent.loaded * 100) / total)
-                  setUploadPercentage(percent)
-                  if (percent === 100) {
-                    setProgress(`Optimizing ${file.name}...`)
-                  }
-                }
-              },
+            const presignRes = await axios.post('/api/protected/upload/presign', {
+              filename: file.name,
+              mimeType: file.type,
+              size: file.size,
+              hash,
+              ...(ownerType === 'brand' ? { brandId: ownerId } : { templateId: ownerId }),
             })
+            presignData = presignRes.data
           } catch (error: any) {
             if (error.response?.status === 409) {
               const msg = error.response.data?.message || 'duplicate detected'
@@ -128,84 +221,61 @@ export default function AssetsManager({
             }
             throw error
           }
+
+          // Step 2: upload directly to R2 (bypasses server — no memory pressure)
+          setUpload({ progress: `Uploading ${file.name}…` })
+          await axios.put(presignData.uploadUrl, file, {
+            headers: { 'Content-Type': file.type },
+            onUploadProgress: (progressEvent) => {
+              const total = progressEvent.total || 0
+              if (total > 0) {
+                const pct = Math.round((progressEvent.loaded * 100) / total)
+                setUpload({ uploadPercentage: pct, progress: `Uploading ${file.name}…` })
+                toast.loading(
+                  `Uploading ${i + 1} of ${acceptedFiles.length} — ${file.name} (${pct}%)`,
+                  { id: TOAST_ID, duration: Infinity },
+                )
+              }
+            },
+          })
+
+          // Step 3: confirm — server creates DB record and queues background optimization
+          await axios.post('/api/protected/upload/confirm', {
+            assetId: presignData.assetId,
+            r2Key: presignData.r2Key,
+            cdnUrl: presignData.cdnUrl,
+            ext: presignData.ext,
+            type: presignData.type,
+            contextAccountId: presignData.contextAccountId,
+            templateId: ownerType === 'template' ? ownerId : null,
+            originalFilename: file.name,
+            mimeType: file.type,
+            hash,
+            size: file.size,
+          })
         }
-        toast.success('All assets uploaded successfully')
-        window.location.reload()
+        toast.success('All assets uploaded successfully', { id: TOAST_ID })
+        if (ownerType === 'brand') {
+          const res = await axios.get(`/api/protected/assets?brandId=${ownerId}`)
+          setAssets(res.data.assets)
+        } else {
+          window.location.reload()
+        }
       } catch (error: unknown) {
         console.error('Upload failed', error)
-        toast.error(`Upload failed: ${(error as Error).message}`)
+        toast.error(`Upload failed: ${(error as Error).message}`, { id: TOAST_ID })
       } finally {
-        setUploading(false)
-        setProgress('')
-        setUploadPercentage(0)
-        setCurrentFileIndex(0)
-        setTotalFiles(0)
+        setUpload({
+          uploading: false,
+          progress: '',
+          uploadPercentage: 0,
+          currentFileIndex: 0,
+          totalFiles: 0,
+        })
       }
     },
     [ownerId, ownerType],
   )
-
-  const handleLinkFolder = async (prefix: string) => {
-    setLinking(true)
-    try {
-      const response = await fetch('/api/protected/r2/link', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prefix,
-          accountId: ownerType === 'account' ? ownerId : null,
-          templateId: ownerType === 'template' ? ownerId : null,
-        }),
-      })
-
-      if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.error || 'Linking failed')
-      }
-
-      toast.success('R2 folder linked successfully')
-      window.location.reload()
-    } catch (error: unknown) {
-      console.error('Linking failed', error)
-      toast.error(`Linking failed: ${(error as Error).message}`)
-    } finally {
-      setLinking(false)
-      setIsLinkModalOpen(false)
-    }
-  }
-
-  const handleUnlinkFolder = async () => {
-    if (
-      !confirm(
-        'Are you sure you want to unlink the R2 folder? This will remove all associated assets from this scope.',
-      )
-    )
-      return
-    setUnlinking(true)
-    try {
-      const response = await fetch('/api/protected/r2/unlink', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accountId: ownerType === 'account' ? ownerId : null,
-          templateId: ownerType === 'template' ? ownerId : null,
-        }),
-      })
-
-      if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.error || 'Unlinking failed')
-      }
-
-      toast.success('R2 folder unlinked successfully')
-      window.location.reload()
-    } catch (error: unknown) {
-      console.error('Unlinking failed', error)
-      toast.error(`Unlinking failed: ${(error as Error).message}`)
-    } finally {
-      setUnlinking(false)
-    }
-  }
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
@@ -304,24 +374,20 @@ export default function AssetsManager({
             <Sparkles size={20} className="text-accent" />
             <h2 className="text-xl font-bold text-white tracking-tight">Asset Library</h2>
           </div>
-          <div className="flex items-center gap-2">
-            {basePath ? (
-              <button
-                onClick={handleUnlinkFolder}
-                disabled={unlinking}
-                className="flex items-center gap-2 px-4 py-2 bg-red-500/10 hover:bg-red-500/20 border border-red-500/20 rounded-xl text-xs font-bold text-red-500 transition-all disabled:opacity-50"
-              >
-                {unlinking ? <Loader2 size={14} className="animate-spin" /> : <Unlink size={14} />}
-                {unlinking ? 'Unlinking...' : 'Unlink R2 Folder'}
-              </button>
-            ) : null}
+          {ownerType === 'brand' && pendingCount > 0 && (
             <button
-              onClick={() => setIsLinkModalOpen(true)}
-              className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-xs font-bold transition-all"
+              onClick={handleOptimizeAll}
+              disabled={optimizingAll}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold bg-accent/10 hover:bg-accent/20 text-accent border border-accent/20 transition-all disabled:opacity-50"
             >
-              <LinkIcon size={14} /> Link R2 Folder
+              {optimizingAll ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <RotateCcw size={13} />
+              )}
+              Optimize all ({pendingCount})
             </button>
-          </div>
+          )}
         </div>
 
         <nav className="flex items-center gap-1 text-[11px] font-bold uppercase tracking-widest text-text-secondary/50 overflow-x-auto pb-1 custom-scrollbar">
@@ -445,6 +511,19 @@ export default function AssetsManager({
             asset={asset}
             selected={selectedIds.has(asset.id)}
             onToggleSelect={() => toggleSelect(asset.id)}
+            onRetry={async () => {
+              try {
+                await axios.post(`/api/protected/upload/retry/${asset.id}`)
+                toast.success('Re-queued for optimization')
+                setAssets((prev) =>
+                  prev.map((a) =>
+                    a.id === asset.id ? { ...a, optimizationStatus: 'pending' } : a,
+                  ),
+                )
+              } catch {
+                toast.error('Failed to retry')
+              }
+            }}
           />
         ))}
       </div>
@@ -462,37 +541,84 @@ export default function AssetsManager({
           </div>
         </div>
       )}
-
-      {/* Modals */}
-      <Modal isOpen={isLinkModalOpen} onClose={() => setIsLinkModalOpen(false)} maxWidth="lg">
-        {linking ? (
-          <div className="flex flex-col items-center justify-center py-16 gap-6">
-            <Loader2 className="animate-spin text-accent" size={48} />
-            <div className="flex flex-col gap-1 text-center">
-              <h3 className="text-lg font-bold text-white uppercase tracking-widest">
-                Handshaking...
-              </h3>
-              <p className="text-sm opacity-50">
-                Indexing remote R2 objects and establishing secure links.
-              </p>
-            </div>
-          </div>
-        ) : (
-          <R2FolderBrowser onSelect={handleLinkFolder} onCancel={() => setIsLinkModalOpen(false)} />
-        )}
-      </Modal>
     </div>
   )
+}
+
+function OptimizationBadge({ status, onRetry }: { status: string; onRetry: () => Promise<void> }) {
+  const [retrying, setRetrying] = useState(false)
+
+  if (status === 'done') {
+    return (
+      <span className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-widest text-green-600/60">
+        <CheckCircle2 size={10} /> Optimized
+      </span>
+    )
+  }
+  if (status === 'processing') {
+    return (
+      <span className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-widest text-blue-400">
+        <Loader2 size={10} className="animate-spin" /> Optimizing…
+      </span>
+    )
+  }
+  if (status === 'pending') {
+    return (
+      <div className="flex items-center gap-2">
+        <span className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-widest text-zinc-500">
+          <Clock size={10} /> Queued
+        </span>
+        <button
+          onClick={async (e) => {
+            e.stopPropagation()
+            setRetrying(true)
+            await onRetry()
+            setRetrying(false)
+          }}
+          disabled={retrying}
+          className="flex items-center gap-0.5 text-[9px] font-bold uppercase tracking-widest text-zinc-400 hover:text-white transition-colors disabled:opacity-40"
+        >
+          {retrying ? <Loader2 size={9} className="animate-spin" /> : <RotateCcw size={9} />}
+          Retry
+        </button>
+      </div>
+    )
+  }
+  if (status === 'failed') {
+    return (
+      <div className="flex items-center gap-2">
+        <span className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-widest text-red-500/80">
+          <AlertTriangle size={10} /> Failed
+        </span>
+        <button
+          onClick={async (e) => {
+            e.stopPropagation()
+            setRetrying(true)
+            await onRetry()
+            setRetrying(false)
+          }}
+          disabled={retrying}
+          className="flex items-center gap-0.5 text-[9px] font-bold uppercase tracking-widest text-zinc-400 hover:text-white transition-colors disabled:opacity-40"
+        >
+          {retrying ? <Loader2 size={9} className="animate-spin" /> : <RotateCcw size={9} />}
+          Retry
+        </button>
+      </div>
+    )
+  }
+  return null
 }
 
 function AssetCard({
   asset,
   selected,
   onToggleSelect,
+  onRetry,
 }: {
   asset: Asset
   selected: boolean
   onToggleSelect: () => void
+  onRetry: () => Promise<void>
 }) {
   const isImage = asset.type === 'IMG' || asset.mimeType.startsWith('image/')
   const isVideo = asset.type === 'VID' || asset.mimeType.startsWith('video/')
@@ -616,7 +742,7 @@ function AssetCard({
       </div>
 
       {/* Info */}
-      <div className="p-4 flex flex-col gap-1 min-w-0">
+      <div className="p-4 flex flex-col gap-1.5 min-w-0">
         <h4
           className={`text-[11px] font-bold truncate tracking-tight transition-colors ${selected ? 'text-accent' : 'text-zinc-300 group-hover:text-white'}`}
           title={`Original: ${asset.originalFilename}`}
@@ -634,8 +760,8 @@ function AssetCard({
                   .padStart(2, '0')}`
               : ''}
           </span>
-          <span className="opacity-0 group-hover:opacity-100 transition-opacity">Asset Entity</span>
         </div>
+        <OptimizationBadge status={asset.optimizationStatus ?? 'done'} onRetry={onRetry} />
       </div>
     </div>
   )

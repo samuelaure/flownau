@@ -2,19 +2,14 @@
 
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
-import {
-  LayoutDashboard,
-  Video,
-  Settings,
-  LogOut,
-  ChevronDown,
-  Plus,
-  Check,
-  Loader2,
-  X,
-} from 'lucide-react'
+import { Video, Settings, LogOut, ChevronDown, Plus, Check, Loader2, X } from 'lucide-react'
 import { useEffect, useState, useRef, Suspense } from 'react'
 import { BrandSwitcher } from './BrandSwitcher'
+
+interface SidebarProps {
+  open?: boolean
+  onClose?: () => void
+}
 
 type NauWorkspace = { id: string; name: string }
 
@@ -118,6 +113,34 @@ function WorkspaceSelector() {
             boxShadow: '0 8px 32px rgba(0,0,0,0.4)',
           }}
         >
+          <button
+            onClick={() => {
+              setOpen(false)
+              router.push('/dashboard')
+            }}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              width: '100%',
+              padding: '10px 14px',
+              background: 'transparent',
+              border: 'none',
+              color: 'var(--text-secondary)',
+              fontSize: '13px',
+              cursor: 'pointer',
+              textAlign: 'left',
+              fontWeight: 400,
+            }}
+            onMouseEnter={(e) => {
+              e.currentTarget.style.background = 'rgba(255,255,255,0.05)'
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.background = 'transparent'
+            }}
+          >
+            All Workspaces
+          </button>
+          <div style={{ borderTop: '1px solid rgba(255,255,255,0.06)' }} />
           {workspaces.map((ws) => (
             <button
               key={ws.id}
@@ -258,48 +281,61 @@ function WorkspaceSelector() {
 
 // ─── Sidebar ──────────────────────────────────────────────────────────────────
 
-const navItems = [
-  { name: 'Overview', href: '/dashboard', icon: LayoutDashboard },
-  { name: 'Settings', href: '/dashboard/settings', icon: Settings },
-]
-
-export default function Sidebar() {
+export default function Sidebar({ open = false, onClose }: SidebarProps) {
   const router = useRouter()
   const pathname = usePathname()
 
-  // If inside a workspace, Overview should point to that workspace
   const workspaceMatch = pathname.match(/^\/dashboard\/workspace\/([^/]+)/)
   const workspaceId = workspaceMatch?.[1] ?? null
 
-  const resolvedItems = navItems.map((item) => {
-    if (item.name === 'Overview' && workspaceId) {
-      return { ...item, href: `/dashboard/workspace/${workspaceId}` }
-    }
-    if (item.name === 'Settings' && workspaceId) {
-      return { ...item, href: `/dashboard/workspace/${workspaceId}/settings` }
-    }
-    return item
-  })
+  const settingsHref = workspaceId
+    ? `/dashboard/workspace/${workspaceId}/settings`
+    : '/dashboard/settings'
+
+  const isSettingsActive = pathname === settingsHref
 
   const handleSignOut = async () => {
     await fetch('/api/auth/logout', { method: 'POST' })
-    router.push('/login')
+    const accountsUrl = process.env.NEXT_PUBLIC_ACCOUNTS_URL ?? 'https://accounts.9nau.com'
+    window.location.href = `${accountsUrl}/login`
   }
+
+  const bottomLinkStyle = (active: boolean) => ({
+    display: 'flex',
+    alignItems: 'center',
+    gap: '12px',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    textDecoration: 'none',
+    color: active ? 'white' : 'var(--text-secondary)',
+    backgroundColor: active ? 'rgba(124, 58, 237, 0.1)' : 'transparent',
+    transition: 'all 0.2s',
+    fontWeight: active ? '600' : '400',
+    fontSize: '14px',
+    border: 'none',
+    cursor: 'pointer',
+    width: '100%',
+    textAlign: 'left' as const,
+  })
 
   return (
     <div
-      className="glass"
-      style={{
-        width: '280px',
-        height: 'calc(100vh - 40px)',
-        margin: '20px',
-        display: 'flex',
-        flexDirection: 'column',
-        padding: '24px',
-        position: 'fixed',
-      }}
+      className={[
+        // Base
+        'fixed z-50 flex flex-col transition-transform duration-300 ease-in-out',
+        // Mobile: full-height flush drawer, rounded right edge
+        'top-0 left-0 h-dvh rounded-r-2xl',
+        // Mobile: glass + border on visible side only
+        'backdrop-blur-xl border-r border-white/[0.08]',
+        'bg-[rgba(26,26,26,0.97)]',
+        // Desktop: restore original floating card look
+        'md:rounded-2xl md:border md:m-5 md:h-[calc(100vh-40px)] md:bg-[rgba(26,26,26,0.8)]',
+        // Slide in/out on mobile; always visible on desktop
+        open ? 'translate-x-0' : '-translate-x-full md:translate-x-0',
+      ].join(' ')}
+      style={{ width: '280px', padding: '24px' }}
     >
-      {/* Logo */}
+      {/* Logo row — includes close button on mobile */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '32px' }}>
         <div style={{ padding: '8px', background: 'var(--accent-color)', borderRadius: '8px' }}>
           <Video size={20} color="white" />
@@ -310,72 +346,56 @@ export default function Sidebar() {
             fontSize: '20px',
             fontFamily: 'Outfit',
             textTransform: 'lowercase',
+            flex: 1,
           }}
         >
           flownaŭ
         </span>
+        {/* Close button — mobile only */}
+        <button
+          className="md:hidden p-1.5 rounded-lg text-text-secondary hover:text-white hover:bg-white/5 transition-colors"
+          onClick={onClose}
+          aria-label="Close menu"
+        >
+          <X size={18} />
+        </button>
       </div>
 
       {/* Workspace selector */}
       <WorkspaceSelector />
 
-      {/* Brand filter (only visible inside a workspace) */}
+      {/* Brand switcher + brand section nav */}
       <Suspense fallback={null}>
         <BrandSwitcher />
       </Suspense>
 
-      {/* Nav */}
-      <nav style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: 1 }}>
-        {resolvedItems.map((item) => {
-          const Icon = item.icon
-          const isActive =
-            item.name === 'Overview'
-              ? pathname === item.href || pathname.startsWith(item.href + '/')
-              : pathname === item.href
-          return (
-            <Link
-              key={item.name}
-              href={item.href}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '12px',
-                padding: '10px 12px',
-                borderRadius: '8px',
-                textDecoration: 'none',
-                color: isActive ? 'white' : 'var(--text-secondary)',
-                backgroundColor: isActive ? 'rgba(124, 58, 237, 0.1)' : 'transparent',
-                transition: 'all 0.2s',
-                fontWeight: isActive ? '600' : '400',
-                fontSize: '14px',
-              }}
-              onMouseEnter={(e) => {
-                if (!isActive) e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.05)'
-              }}
-              onMouseLeave={(e) => {
-                if (!isActive) e.currentTarget.style.backgroundColor = 'transparent'
-              }}
-            >
-              <Icon size={18} color={isActive ? 'white' : 'currentColor'} />
-              {item.name}
-            </Link>
-          )
-        })}
-      </nav>
+      {/* Spacer */}
+      <div style={{ flex: 1 }} />
 
+      {/* Workspace Settings */}
+      <Link
+        href={settingsHref}
+        style={bottomLinkStyle(isSettingsActive)}
+        onMouseEnter={(e) => {
+          if (!isSettingsActive) e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.05)'
+        }}
+        onMouseLeave={(e) => {
+          if (!isSettingsActive) e.currentTarget.style.backgroundColor = 'transparent'
+        }}
+      >
+        <Settings size={18} color={isSettingsActive ? 'white' : 'currentColor'} />
+        Workspace Settings
+      </Link>
+
+      {/* Sign Out */}
       <button
         onClick={handleSignOut}
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '12px',
-          padding: '10px 12px',
-          borderRadius: '8px',
-          color: 'var(--text-secondary)',
-          background: 'transparent',
-          border: 'none',
-          cursor: 'pointer',
-          fontSize: '14px',
+        style={bottomLinkStyle(false)}
+        onMouseEnter={(e) => {
+          e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.05)'
+        }}
+        onMouseLeave={(e) => {
+          e.currentTarget.style.backgroundColor = 'transparent'
         }}
       >
         <LogOut size={18} />

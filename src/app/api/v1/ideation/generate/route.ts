@@ -1,32 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { generateContentIdeas } from '@/modules/ideation/ideation.service'
+import { validateServiceToken, unauthorizedResponse } from '@/modules/shared/nau-auth'
 
 export async function POST(request: NextRequest) {
-  // Auth guard
-  const authHeader = request.headers.get('authorization')
-  const expectedKey = process.env.NAU_SERVICE_KEY
-  if (!expectedKey || !authHeader || authHeader !== `Bearer ${expectedKey}`) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+  if (!(await validateServiceToken(request))) return unauthorizedResponse()
 
   try {
     const body = await request.json()
-    const { brandName, dna, brandDNA, inspoItems, recentContent, recentPosts } = body
+    const { topic, language, count, recentContent } = body
 
-    const resolvedDna = dna || brandDNA
-    if (!brandName || !resolvedDna) {
-      return NextResponse.json(
-        { error: 'Missing required fields: brandName, dna' },
-        { status: 400 },
-      )
+    if (!topic?.trim()) {
+      return NextResponse.json({ error: 'Missing required field: topic' }, { status: 400 })
     }
 
     const result = await generateContentIdeas({
-      brandName,
-      dna: resolvedDna,
-      count: body.count ?? 5,
-      inspoItems: inspoItems || [],
-      recentContent: recentContent || recentPosts || [],
+      topic,
+      language: language ?? 'Spanish',
+      count: count ?? 9,
+      recentContent: recentContent ?? [],
     })
 
     return NextResponse.json({ success: true, ...result })

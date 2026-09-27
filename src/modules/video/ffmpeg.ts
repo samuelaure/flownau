@@ -29,6 +29,16 @@ if (envFfprobe && fs.existsSync(envFfprobe)) {
   ffmpeg.setFfprobePath(envFfprobe)
 }
 
+export function getVideoCodec(inputPath: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    ffmpeg.ffprobe(inputPath, (err, metadata) => {
+      if (err) return resolve(null)
+      const videoStream = metadata.streams.find((s) => s.codec_type === 'video')
+      resolve(videoStream?.codec_name ?? null)
+    })
+  })
+}
+
 /**
  * Compresses a video file.
  * Ensures dimensions fit within 1080x1920 (portrait) or 1920x1080 (landscape)
@@ -40,7 +50,7 @@ export function compressVideo(inputPath: string, outputPath: string): Promise<vo
       .outputOptions([
         '-c:v libx264',
         '-crf 22',
-        '-preset medium',
+        '-preset veryfast',
         '-c:a aac',
         '-b:a 128k',
         '-pix_fmt yuv420p',
@@ -59,6 +69,33 @@ export function compressVideo(inputPath: string, outputPath: string): Promise<vo
       })
       .on('end', () => {
         logger.info('Video compression finished')
+        resolve()
+      })
+      .save(outputPath)
+  })
+}
+
+export function compressVideoForArchive(inputPath: string, outputPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .outputOptions([
+        '-c:v libx264',
+        '-crf 35',
+        '-preset medium',
+        '-c:a aac',
+        '-b:a 96k',
+        '-pix_fmt yuv420p',
+        '-movflags +faststart',
+      ])
+      .on('start', (commandLine) => {
+        logger.debug({ commandLine }, 'Spawned FFmpeg (archive compress)')
+      })
+      .on('error', (err) => {
+        logger.error({ err }, 'Archive video compression error')
+        reject(err)
+      })
+      .on('end', () => {
+        logger.info('Archive video compression finished')
         resolve()
       })
       .save(outputPath)
@@ -133,6 +170,42 @@ export function generateThumbnail(inputPath: string, outputPath: string): Promis
         logger.error({ err }, 'Thumbnail generation error')
         reject(err)
       })
+  })
+}
+
+/**
+ * Splits a video into fixed-length segments using stream copy (no re-encode).
+ * outputPattern must be a printf-style path e.g. "/tmp/seg_%03d.mp4".
+ * Returns the number of segments produced.
+ */
+export function splitVideo(
+  inputPath: string,
+  outputPattern: string,
+  segmentSecs: number,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let segmentCount = 0
+    ffmpeg(inputPath)
+      .outputOptions([
+        '-c copy',
+        '-f segment',
+        `-segment_time ${segmentSecs}`,
+        '-reset_timestamps 1',
+      ])
+      .on('start', (cmd) => logger.debug({ cmd }, 'Spawned FFmpeg (split)'))
+      .on('progress', (p) => {
+        // segment muxer emits a new timemark each time a segment is closed
+        if (p.timemark) segmentCount++
+      })
+      .on('error', (err) => {
+        logger.error({ err }, 'Video split error')
+        reject(err)
+      })
+      .on('end', () => {
+        logger.info({ segmentCount }, 'Video split finished')
+        resolve(segmentCount)
+      })
+      .save(outputPattern)
   })
 }
 

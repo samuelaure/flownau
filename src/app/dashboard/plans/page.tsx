@@ -51,7 +51,7 @@ export default async function PlansPage({
         lt: new Date(targetDate.getTime() + 24 * 60 * 60 * 1000),
       },
     },
-    include: { account: { select: { id: true, username: true, profileImage: true } } },
+    include: { brand: { select: { id: true, name: true } } },
     orderBy: { createdAt: 'asc' },
   })
 
@@ -62,7 +62,6 @@ export default async function PlansPage({
     const pieces = (plan.pieces as unknown as PlanPiece[]) ?? []
     const planAlerts = (plan.pieces as unknown as { alerts?: PlanAlert[] })?.alerts ?? []
 
-    // Simulated or derived slots based on pieces or the brand's ContentPlanner
     const slots = pieces.map((p) => ({
       time: p.scheduledAt
         ? new Date(p.scheduledAt).toLocaleTimeString(undefined, {
@@ -76,9 +75,9 @@ export default async function PlansPage({
     }))
 
     return {
-      accountId: plan.account.id,
-      username: plan.account.username || 'Unknown',
-      profileImage: plan.account.profileImage,
+      brandId: plan.brand.id,
+      username: plan.brand.name || 'Unknown',
+      profileImage: null,
       alerts: planAlerts,
       slots,
       pieces,

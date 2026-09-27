@@ -1,5 +1,5 @@
 import { prisma } from '@/modules/shared/prisma'
-import type { Prisma } from '@prisma/client'
+import type { Prisma } from '@/generated/prisma'
 import crypto from 'crypto'
 
 // ─── Head Talk Detection ───────────────────────────────────────────
@@ -86,16 +86,16 @@ interface DailyPlanResult {
  * Generates a daily content plan for a given account + date.
  * Idempotent: if a plan already exists for that date, returns it.
  */
-export async function generateDailyPlan(accountId: string, date: Date): Promise<DailyPlanResult> {
+export async function generateDailyPlan(brandId: string, date: Date): Promise<DailyPlanResult> {
   const dateOnly = new Date(date.toISOString().split('T')[0])
 
   // 1. Fetch account info
-  const account = await prisma.socialAccount.findUnique({
-    where: { id: accountId },
+  const account = await prisma.socialProfile.findUnique({
+    where: { id: brandId },
   })
 
   if (!account) {
-    throw new Error(`[DailyPlan] Account ${accountId} not found`)
+    throw new Error(`[DailyPlan] Account ${brandId} not found`)
   }
 
   // 2. Get existing compositions for today
@@ -103,15 +103,14 @@ export async function generateDailyPlan(accountId: string, date: Date): Promise<
   const endOfDay = new Date(dateOnly)
   endOfDay.setUTCDate(endOfDay.getUTCDate() + 1)
 
-  const todayCompositions = await prisma.composition.findMany({
+  const todayCompositions = await prisma.post.findMany({
     where: {
-      accountId,
+      brandId,
       OR: [
         { scheduledAt: { gte: startOfDay, lt: endOfDay } },
         { createdAt: { gte: startOfDay, lt: endOfDay } },
       ],
     },
-    include: { idea: true },
     orderBy: { scheduledAt: 'asc' },
   })
 
@@ -123,7 +122,7 @@ export async function generateDailyPlan(accountId: string, date: Date): Promise<
 
     return {
       id: comp.id,
-      format: comp.format,
+      format: comp.format ?? 'reel',
       status: comp.status,
       scheduledAt: comp.scheduledAt?.toISOString() ?? null,
       caption: comp.caption
@@ -146,7 +145,7 @@ export async function generateDailyPlan(accountId: string, date: Date): Promise<
   }
 
   // 5. Build head-talk scripts from pending ideas
-  const scripts = await getHeadTalkScripts(accountId)
+  const scripts = await getHeadTalkScripts(brandId)
 
   // 6. Generate alerts
   const alerts = await generateAlerts(account)
@@ -164,10 +163,10 @@ export async function generateDailyPlan(accountId: string, date: Date): Promise<
   // 8. Upsert ContentPlan record
   await prisma.contentPlan.upsert({
     where: {
-      accountId_date: { accountId, date: dateOnly },
+      brandId_date: { brandId, date: dateOnly },
     },
     create: {
-      accountId,
+      brandId,
       date: dateOnly,
       pieces: pieces as unknown as Prisma.InputJsonValue,
       scripts: scripts as unknown as Prisma.InputJsonValue,
@@ -187,12 +186,12 @@ export async function generateDailyPlan(accountId: string, date: Date): Promise<
 /**
  * Returns pending recording scripts for ideas that require face-to-camera content.
  */
-export async function getHeadTalkScripts(accountId: string): Promise<ScriptSummary[]> {
+export async function getHeadTalkScripts(brandId: string): Promise<ScriptSummary[]> {
   // Find approved ideas that look like head-talk content
-  const approvedIdeas = await prisma.contentIdea.findMany({
+  const approvedIdeas = await prisma.post.findMany({
     where: {
-      accountId,
-      status: { in: ['PENDING', 'APPROVED'] },
+      brandId,
+      status: { in: ['IDEA_PENDING', 'IDEA_APPROVED'] },
     },
     orderBy: { createdAt: 'desc' },
     take: 20,
@@ -251,7 +250,7 @@ async function generateAlerts(account: {
   // Low asset pool check
   const unusedVideoAssetCount = await prisma.asset.count({
     where: {
-      accountId: account.id,
+      brandId: account.id,
       type: 'VID',
       usageCount: 0,
     },
@@ -266,12 +265,12 @@ async function generateAlerts(account: {
   }
 
   // Low ideas check
-  const pendingIdeasCount = await prisma.contentIdea.count({
-    where: { accountId: account.id, status: 'PENDING' },
+  const pendingIdeasCount = await prisma.post.count({
+    where: { brandId: account.id, status: 'IDEA_PENDING' },
   })
 
-  const approvedIdeasCount = await prisma.contentIdea.count({
-    where: { accountId: account.id, status: 'APPROVED' },
+  const approvedIdeasCount = await prisma.post.count({
+    where: { brandId: account.id, status: 'IDEA_APPROVED' },
   })
 
   if (pendingIdeasCount + approvedIdeasCount < 3) {

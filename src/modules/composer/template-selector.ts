@@ -1,5 +1,5 @@
 import { prisma } from '@/modules/shared/prisma'
-import type { Template } from '@prisma/client'
+import type { Template } from '@/generated/prisma'
 import type { ContentFormat } from '@/types/content'
 
 /**
@@ -8,7 +8,7 @@ import type { ContentFormat } from '@/types/content'
  * Selection rules:
  *   - Scope: account's own templates PLUS workspace-scoped templates from sibling
  *     accounts inside the same workspace.
- *   - Each candidate must have an `AccountTemplateConfig` row for this account with
+ *   - Each candidate must have an `BrandTemplateConfig` row for this account with
  *     `enabled = true`.
  *   - Format: Template.sceneType or Template.config.format (loose match) must align
  *     with the idea's format. If no template declares a format preference we fall
@@ -19,20 +19,20 @@ import type { ContentFormat } from '@/types/content'
  * Returns null if nothing matches (caller decides how to degrade).
  */
 export async function selectTemplateForIdea(params: {
-  accountId: string
+  brandId: string
   format: ContentFormat
 }): Promise<Template | null> {
-  const { accountId, format } = params
+  const { brandId, format } = params
 
-  const account = await prisma.socialAccount.findUnique({
-    where: { id: accountId },
+  const account = await prisma.socialProfile.findUnique({
+    where: { id: brandId },
     select: { workspaceId: true },
   })
   if (!account) return null
 
   // Candidate templates = own templates OR workspace-scoped templates from the same workspace.
   const siblingAccountIds = (
-    await prisma.socialAccount.findMany({
+    await prisma.socialProfile.findMany({
       where: { workspaceId: account.workspaceId },
       select: { id: true },
     })
@@ -41,14 +41,14 @@ export async function selectTemplateForIdea(params: {
   const candidates = await prisma.template.findMany({
     where: {
       OR: [
-        { accountId },
+        { brandId },
         {
-          accountId: { in: siblingAccountIds },
+          brandId: { in: siblingAccountIds },
           scope: 'workspace',
         },
       ],
-      accountConfigs: {
-        some: { accountId, enabled: true },
+      brandConfigs: {
+        some: { brandId, enabled: true },
       },
     },
     orderBy: { createdAt: 'asc' },
@@ -56,27 +56,48 @@ export async function selectTemplateForIdea(params: {
 
   if (candidates.length === 0) return null
 
-  // Loose format match: look at sceneType and config.format (if present).
-  const matchesFormat = (t: Template): boolean => {
+  // Two-pass format match to prioritize exact matches (e.g. trial_reel idea -> trial_reel template)
+  // over loose fallback matches.
+  const isExactMatch = (t: Template): boolean => {
+    if (t.format === format) return true
     const configFormat =
       typeof t.config === 'object' && t.config && 'format' in t.config
         ? String((t.config as Record<string, unknown>).format)
         : null
     if (configFormat === format) return true
     if (t.sceneType && t.sceneType === format) return true
-    // Reels vs trial_reels use the same template per Phase 18 decision.
-    if ((format === 'reel' || format === 'trial_reel') && configFormat === 'reel') return true
-    if ((format === 'reel' || format === 'trial_reel') && t.sceneType === 'reel') return true
-    // If a template declares no format, treat it as universal.
-    return !configFormat && !t.sceneType
+    return false
   }
 
-  const filtered = candidates.filter(matchesFormat)
-  const pool = filtered.length > 0 ? filtered : candidates
+  const isLooseMatch = (t: Template): boolean => {
+    // Explicit exclusions: "trial_*" templates are ONLY for their specific formats.
+    if (t.format === 'trial_reel' && format !== 'trial_reel') return false
+    if (t.format === 'trial_head_talk' && format !== 'trial_head_talk') return false
 
-  // Usage-weighted: count recent Composition usage per template and prefer the least-used.
+    const configFormat =
+      typeof t.config === 'object' && t.config && 'format' in t.config
+        ? String((t.config as Record<string, unknown>).format)
+        : null
+
+    // Reels vs trial_reels fallback (Phase 18).
+    if (format === 'trial_reel' && (t.format === 'reel' || configFormat === 'reel' || t.sceneType === 'reel')) return true
+    if (format === 'reel' && (t.format === 'reel' || configFormat === 'reel' || t.sceneType === 'reel')) return true
+
+    // Head talk fallback.
+    if (format === 'trial_head_talk' && (t.format === 'head_talk' || configFormat === 'head_talk' || t.sceneType === 'head_talk')) return true
+    if (format === 'head_talk' && (t.format === 'head_talk' || configFormat === 'head_talk' || t.sceneType === 'head_talk')) return true
+
+    // If a template declares no format, treat it as universal.
+    return !t.format && !configFormat && !t.sceneType
+  }
+
+  const exactMatches = candidates.filter(isExactMatch)
+  const looseMatches = candidates.filter(isLooseMatch)
+  const pool = exactMatches.length > 0 ? exactMatches : (looseMatches.length > 0 ? looseMatches : candidates)
+
+  // Usage-weighted: count recent Post usage per template and prefer the least-used.
   const recentWindow = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
-  const usageCounts = await prisma.composition.groupBy({
+  const usageCounts = await prisma.post.groupBy({
     by: ['templateId'],
     where: {
       templateId: { in: pool.map((t) => t.id) },

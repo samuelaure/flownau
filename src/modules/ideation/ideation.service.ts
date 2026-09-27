@@ -1,145 +1,121 @@
-import OpenAI from 'openai'
+import { getAdminModelClient } from '@/modules/shared/admin-model'
+import { reportFlownauUsage } from '@/modules/shared/report-usage'
 import { z } from 'zod'
-import { zodResponseFormat } from 'openai/helpers/zod'
+import { buildPrompt } from '@/modules/prompts/kernel'
 
 const IdeationOutputSchema = z.object({
   ideas: z.array(
     z.object({
-      hook: z.string().describe('A compelling opening hook for the content piece.'),
-      angle: z.string().describe('The unique angle or perspective for this idea.'),
-      script: z.string().describe('A full content script or narrative, ready for recording.'),
-      cta: z.string().describe('A call-to-action suggestion.'),
-      format: z
-        .enum(['reel', 'trial_reel', 'head_talk', 'carousel', 'static_post', 'story'])
-        .describe('Recommended content format.'),
-      inspoItemId: z
+      concept: z
         .string()
-        .nullable()
-        .optional()
-        .describe('ID of the InspoItem that inspired this idea.'),
+        .describe(
+          'A single standalone paragraph (25–40 words) built from the three sharing mechanisms: identity-signal thesis, knowledge-gap insight, reframe/implication.',
+        ),
+      angle: z
+        .enum(['direct', 'complementary', 'indirect'])
+        .describe('Which prism angle this idea uses.'),
     }),
   ),
-  briefSummary: z.string().describe('A brief meta-summary of the ideation session.'),
+  briefSummary: z.string().describe('One sentence summarising the session.'),
 })
 
 export type IdeationOutput = z.infer<typeof IdeationOutputSchema>
 
-/**
- * Unified generation request used by all three origins:
- *   - Origin 1 (Captured): concept = voice transcript / capture text
- *   - Origin 2 (Manual): concept = operator input
- *   - Origin 3 (Automatic): digest from nauthenticity synthesis engine; concept omitted
- */
+export interface LlmTrace {
+  provider: string
+  model: string
+  registryId: string
+  systemPrompt: string
+  userMessage: string
+  generatedAt: string
+}
+
+export interface IdeationOutputWithTrace extends IdeationOutput {
+  trace: LlmTrace
+}
+
 export interface GenerationRequest {
-  brandName: string
-  dna: string // Brand DNA (persona system prompt)
-  strategy?: string // Optional IdeasFramework prompt for creative direction
-  count: number // How many ideas to generate
-  concept?: string // Source concept driving this generation (captured/manual origin)
-  digest?: { content: string; attachedUrls: string[] } // Phase 11: mechanical InspoBase digest
-  inspoItems?: InspoItemInput[] // Legacy: individual InspoItems (used by v1/ideation/cron)
+  topic: string
+  language?: string
+  count?: number
   recentContent?: string[]
+  userInstructions?: string | null
+  brandContext?: string | null
+  brandId?: string
+  workspaceId?: string
+  userId?: string
 }
 
-interface InspoItemInput {
-  id: string
-  type: string
-  note: string | null
-  extractedHook: string | null
-  extractedTheme: string | null
-  adaptedScript: string | null
-  postCaption?: string | null
-  postTranscript?: string | null
-}
-
-export async function generateContentIdeas(req: GenerationRequest): Promise<IdeationOutput> {
-  const apiKey = process.env.OPENAI_API_KEY
-  if (!apiKey) {
-    throw new Error('OPENAI_API_KEY is not configured. Cannot generate content ideas.')
+export async function generateContentIdeas(
+  req: GenerationRequest,
+): Promise<IdeationOutputWithTrace> {
+  if (!req.topic?.trim()) {
+    throw new Error('Topic is required for idea generation.')
   }
 
-  const openai = new OpenAI({ apiKey })
+  const language = req.language ?? 'Spanish'
 
-  let contextBlock = ''
+  const { systemPrompt, layers } = buildPrompt({
+    base: 'ideation',
+    brandContext: req.brandContext,
+    customPrompt: req.userInstructions,
+    language,
+  })
 
-  contextBlock += `## BRAND DNA\n${req.dna}\n\n`
+  const userMessage = buildUserMessage(req)
 
-  if (req.strategy) {
-    contextBlock += `## IDEATION STRATEGY\n${req.strategy}\n\n`
-  }
+  const { client: llm, model, registryId, provider } = await getAdminModelClient('ideation')
 
-  if (req.concept) {
-    contextBlock += `## SOURCE CONCEPT\nGenerate ideas directly inspired by this concept:\n${req.concept}\n\n`
-  }
+  const result = await llm.parseCompletion({
+    model,
+    temperature: 0.8,
+    schema: IdeationOutputSchema as any,
+    schemaName: 'IdeationOutput',
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userMessage },
+    ],
+    timeoutMs: 60_000,
+  })
 
-  if (req.digest) {
-    contextBlock += `## CREATIVE DIGEST\nThis is the brand's current creative direction synthesized from recent inspiration:\n${req.digest.content}\n\n`
-    if (req.digest.attachedUrls.length > 0) {
-      contextBlock += `Reference posts that shaped this direction:\n`
-      req.digest.attachedUrls.forEach((url) => {
-        contextBlock += `- ${url}\n`
-      })
-      contextBlock += '\n'
-    }
-  }
-
-  if (req.inspoItems && req.inspoItems.length > 0) {
-    contextBlock += `## INSPO BASE (${req.inspoItems.length} items)\n`
-    req.inspoItems.forEach((item, i) => {
-      contextBlock += `### Item ${i + 1} (${item.type}) [ID: ${item.id}]\n`
-      if (item.note) contextBlock += `User Note: ${item.note}\n`
-      if (item.extractedHook) contextBlock += `Hook: ${item.extractedHook}\n`
-      if (item.extractedTheme) contextBlock += `Theme: ${item.extractedTheme}\n`
-      if (item.postCaption) contextBlock += `Caption: ${item.postCaption}\n`
-      if (item.postTranscript) contextBlock += `Transcript: ${item.postTranscript}\n`
-      if (item.adaptedScript) contextBlock += `Adapted Script: ${item.adaptedScript}\n`
-      contextBlock += '\n'
+  if (result.usage) {
+    reportFlownauUsage({
+      operation: 'ideation',
+      brandId: req.brandId,
+      workspaceId: req.workspaceId,
+      userId: req.userId,
+      usage: result.usage,
     })
   }
+
+  const data = result.data as IdeationOutput
+  return {
+    ...data,
+    trace: {
+      provider,
+      model,
+      registryId,
+      systemPrompt,
+      userMessage,
+      generatedAt: new Date().toISOString(),
+    },
+  }
+}
+
+function buildUserMessage(req: GenerationRequest): string {
+  const countInstruction =
+    req.count != null
+      ? `Generate exactly ${req.count} ideas`
+      : `Generate as many ideas as genuinely capture distinct angles — be moderate, quality over quantity`
+
+  let msg = `${countInstruction} about:\n\n${req.topic}`
 
   if (req.recentContent && req.recentContent.length > 0) {
-    contextBlock += `## RECENT PUBLISHED CONTENT (avoid repetition)\n`
-    req.recentContent.forEach((p) => {
-      contextBlock += `- ${p}\n`
+    msg += `\n\nRECENT PUBLISHED CONTENT — do not repeat these topics:\n`
+    req.recentContent.forEach((c) => {
+      msg += `- ${c}\n`
     })
-    contextBlock += '\n'
   }
 
-  const completion = await openai.chat.completions.parse(
-    {
-      model: 'gpt-4o',
-      temperature: 0.7,
-      messages: [
-        {
-          role: 'system',
-          content: `You are the Content Ideation Engine for "${req.brandName}".
-Generate exactly ${req.count} fresh, high-quality content ideas.
-
-RULES:
-1. Each idea must have a compelling hook, a unique angle, a full script, and a CTA.
-2. Reference inspoItemIds when an idea is directly inspired by a specific InspoItem.
-3. Recommend the best format for each idea: reel (short video), trial_reel (test/experimental reel), head_talk (talking-head script — no video assets, user records themselves), carousel (swipeable slides), static_post (single image), story (Instagram/TikTok story).
-4. Avoid repeating topics from "Recent Published Content".
-5. Honor the Brand DNA for tone, voice, and values.
-6. If a Source Concept is provided, all ideas must be directly inspired by it.
-7. Write scripts in the brand's natural language (typically Spanish).
-
-Return valid JSON matching the schema.`,
-        },
-        {
-          role: 'user',
-          content: contextBlock,
-        },
-      ],
-      response_format: zodResponseFormat(IdeationOutputSchema, 'IdeationOutput'),
-    },
-    { timeout: 60_000 },
-  )
-
-  const parsed = completion.choices[0].message.parsed
-  if (!parsed) {
-    throw new Error('Failed to parse ideation AI response.')
-  }
-
-  return parsed as IdeationOutput
+  return msg
 }

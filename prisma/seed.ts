@@ -1,26 +1,29 @@
-import { PrismaClient } from '@prisma/client'
+import { PrismaClient } from '../src/generated/prisma'
+import { PrismaPg } from '@prisma/adapter-pg'
+import pg from 'pg'
+import { seedSystemTemplates, seedTemplatesForBrand } from './seeds/templates'
 
-const prisma = new PrismaClient()
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL })
+const adapter = new PrismaPg(pool)
+const prisma = new PrismaClient({ adapter })
 
 async function main() {
-  const adminEmail = process.env.INITIAL_ADMIN_EMAIL
-  const adminPassword = process.env.INITIAL_ADMIN_PASSWORD
+  // Seed system-scoped platform templates (available to all brands)
+  console.log('\n📐 Seeding system templates…')
+  await seedSystemTemplates(prisma)
 
-  if (!adminEmail || !adminPassword) {
-    console.log(
-      'ℹ️ Skipping admin creation: INITIAL_ADMIN_EMAIL or INITIAL_ADMIN_PASSWORD not set. Use 9naŭ API to create users.',
-    )
-  } else {
-    console.log(
-      'ℹ️ Admin users are now managed by 9naŭ API. Register via POST /api/auth/register on the 9naŭ service.',
-    )
+  // Activate system templates for all existing brands
+  const brands = await prisma.brand.findMany()
+  for (const brand of brands) {
+    console.log(`\n🔗 Activating system templates for brand "${brand.name}" (${brand.id})…`)
+    await seedTemplatesForBrand(prisma, brand.id)
   }
 
-  // Phase 18: Templates are now account-scoped (require accountId).
-  // Sample template and backup restoration are skipped in seed — use the dashboard to create templates.
-  console.log(
-    'ℹ️ Template seeding skipped — templates are account-scoped (Phase 18). Create via the account Templates tab.',
-  )
+  if (brands.length === 0) {
+    console.log(
+      'ℹ️ No brands found — system templates seeded. Run seed again after creating the first brand to activate them.',
+    )
+  }
 }
 
 main()
@@ -30,4 +33,5 @@ main()
   })
   .finally(async () => {
     await prisma.$disconnect()
+    await pool.end()
   })

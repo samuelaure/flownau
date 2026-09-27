@@ -2,20 +2,77 @@
 
 import { prisma } from '@/modules/shared/prisma'
 import { storage } from '@/modules/shared/r2'
+import { flownau, assetTypeFromMime } from '@samuelaure/nau-storage'
 import { revalidatePath } from 'next/cache'
 import { ApifyService } from '@/modules/accounts/apify'
 import { downloadAndUploadProfileImage } from '@/modules/accounts/profile-image-service'
 import { checkAuth, getUserPrimaryWorkspace } from '@/modules/shared/actions'
+import {
+  DEFAULT_FRAMEWORK_NAME,
+  DEFAULT_FRAMEWORK_PROMPT,
+  DEFAULT_PRINCIPLES_NAME,
+  DEFAULT_PRINCIPLES_PROMPT,
+} from '@/modules/shared/pipeline-defaults'
 import { z } from 'zod'
+import { getValidToken } from '@/lib/auth'
 
-// --- HELPER SCHEMAS ---
-const AccountSchema = z.object({
-  username: z.string().min(1, 'Username is required'),
+const SocialProfileSchema = z.object({
+  username: z
+    .string()
+    .min(1, 'Username is required')
+    .transform((val) => val.replace(/^@/, '').toLowerCase()),
   accessToken: z.string().min(1, 'Access Token is required'),
   platformId: z.string().min(1, 'Platform ID is required'),
 })
 
-const AccountUpdateSchema = z.object({
+/**
+ * Sync a social profile to nauthenticity so it's discoverable from nauthenticity's content section
+ */
+async function syncToNauthenticity(
+  username: string,
+  profileImageUrl: string | null = null,
+  brandId?: string,
+  workspaceId?: string,
+) {
+  try {
+    const nauthenticityUrl = process.env.NAUTHENTICITY_URL || 'http://localhost:3007'
+    const authSecret = process.env.AUTH_SECRET
+    if (!authSecret) {
+      console.warn('[SyncToNauthenticity] AUTH_SECRET missing — cannot sync')
+      return
+    }
+
+    const { signServiceToken } = await import('@samuelaure/nau-auth')
+    const token = await signServiceToken({ secret: authSecret, iss: 'flownau', aud: 'nauthenticity' })
+
+    await fetch(`${nauthenticityUrl}/api/v1/social-profiles/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        username,
+        platform: 'instagram',
+        profileImageUrl,
+        brandId,
+        workspaceId,
+      }),
+    }).catch((err) => {
+      // Log but don't fail — sync to nauthenticity is nice-to-have
+      console.warn('[SyncToNauthenticity] Failed to sync profile:', err)
+    })
+  } catch (error) {
+    console.warn('[SyncToNauthenticity] Error:', error)
+  }
+}
+
+const BrandUpdateSchema = z.object({
+  shortCode: z.string().nullable().optional(),
+  language: z.string().nullable().optional(),
+})
+
+const SocialProfileUpdateSchema = z.object({
   username: z.string().min(1, 'Username is required'),
   platformId: z.string().min(1, 'Platform ID is required'),
   accessToken: z
@@ -23,12 +80,10 @@ const AccountUpdateSchema = z.object({
     .optional()
     .or(z.literal(''))
     .transform((val) => val || undefined),
-  directorPrompt: z.string().optional(),
-  creationPrompt: z.string().optional(),
 })
 
 const PrepareUploadSchema = z.object({
-  accountId: z.string().min(1),
+  brandId: z.string().min(1),
   filename: z.string().min(1),
   size: z.number().positive(),
   contentType: z.string().min(1),
@@ -36,7 +91,7 @@ const PrepareUploadSchema = z.object({
 })
 
 const ConfirmUploadSchema = z.object({
-  accountId: z.string().min(1),
+  brandId: z.string().min(1),
   assetData: z.object({
     originalFilename: z.string(),
     systemFilename: z.string(),
@@ -50,22 +105,20 @@ const ConfirmUploadSchema = z.object({
 
 const IdSchema = z.string().min(1)
 
-// --- CONSTANTS ---
 const VIDEO_TYPES = ['video/mp4', 'video/quicktime', 'video/x-msvideo', 'video/x-matroska']
 const AUDIO_TYPES = ['audio/mpeg', 'audio/wav', 'audio/aac', 'audio/ogg', 'audio/x-m4a']
 
-// --- ACCOUNT ACTIONS ---
+// ── Brand actions ──────────────────────────────────────────────────────────────
 
-/** Quick Setup: create a named brand in 9naŭ without requiring an Instagram connection. */
-export async function addBrand(formData: FormData) {
+/** Create a brand in 9naŭ API and upsert a local Brand record in flownau. */
+export async function addBrand(formData: FormData): Promise<{ id: string; workspaceId: string }> {
   const explicitWorkspaceId = (formData.get('workspaceId') as string | null) || null
   const { workspaceId: primaryWorkspaceId } = await getUserPrimaryWorkspace()
   const workspaceId = explicitWorkspaceId ?? primaryWorkspaceId
   const name = (formData.get('brandName') as string | null)?.trim()
   if (!name) throw new Error('Brand name is required')
 
-  const cookieStore = await import('next/headers').then((m) => m.cookies())
-  const token = cookieStore.get('nau_token')?.value
+  const token = await getValidToken()
   const nauApiUrl = process.env.NAU_API_URL ?? 'http://9nau-api:3000'
 
   const res = await fetch(`${nauApiUrl}/workspaces/${workspaceId}/brands`, {
@@ -79,130 +132,187 @@ export async function addBrand(formData: FormData) {
     throw new Error(`Failed to create brand: ${text}`)
   }
 
+  const nauBrand = (await res.json()) as { id: string }
+
+  // Upsert local Brand record so content pipeline can anchor to it
+  await prisma.brand.upsert({
+    where: { id: nauBrand.id },
+    create: { id: nauBrand.id, workspaceId, name },
+    update: { name, workspaceId },
+  })
+
+  // Seed starter pipeline records so the brand works out of the box.
+  // These are real, fully editable records — not system defaults.
+  // The user can modify or delete them at any time.
+  await Promise.all([
+    prisma.ideasFramework.create({
+      data: {
+        brandId: nauBrand.id,
+        workspaceId,
+        name: DEFAULT_FRAMEWORK_NAME,
+        systemPrompt: DEFAULT_FRAMEWORK_PROMPT,
+        isDefault: true,
+      },
+    }),
+    prisma.contentCreationPrinciples.create({
+      data: {
+        brandId: nauBrand.id,
+        workspaceId,
+        name: DEFAULT_PRINCIPLES_NAME,
+        systemPrompt: DEFAULT_PRINCIPLES_PROMPT,
+        isDefault: true,
+      },
+    }),
+  ])
+
   revalidatePath('/dashboard')
+  return { id: nauBrand.id, workspaceId }
 }
 
-export async function addAccount(formData: FormData) {
-  const { workspaceId: primaryWorkspaceId } = await getUserPrimaryWorkspace()
+/** Update brand-level pipeline config (language, shortCode). */
+export async function updateBrand(brandId: string, formData: FormData) {
+  await checkAuth()
+  const parsedId = IdSchema.parse(brandId)
+  const { shortCode, language } = BrandUpdateSchema.parse({
+    shortCode: formData.get('shortCode'),
+    language: formData.get('language'),
+  })
 
-  const rawData = {
-    username: formData.get('username'),
-    accessToken: formData.get('accessToken'),
-    platformId: formData.get('platformId'),
+  // Brand identity fields (all optional)
+  const primaryColor = (formData.get('bi_primaryColor') as string | null)?.trim() || undefined
+  const secondaryColor = (formData.get('bi_secondaryColor') as string | null)?.trim() || undefined
+  const titleFont = (formData.get('bi_titleFont') as string | null)?.trim() || undefined
+  const bodyFont = (formData.get('bi_bodyFont') as string | null)?.trim() || undefined
+  const overlayOpacity = formData.get('bi_overlayOpacity')
+    ? parseFloat(formData.get('bi_overlayOpacity') as string)
+    : undefined
+  const maxTextSize = formData.get('bi_maxTextSize')
+    ? parseInt(formData.get('bi_maxTextSize') as string, 10)
+    : undefined
+
+  const existing = await prisma.brand.findUnique({
+    where: { id: parsedId },
+    select: { brandIdentity: true },
+  })
+  const existingIdentity = (existing?.brandIdentity as Record<string, unknown>) ?? {}
+
+  const brandIdentity: Record<string, unknown> = {
+    ...existingIdentity,
+    ...(primaryColor !== undefined && { primaryColor }),
+    ...(secondaryColor !== undefined && { secondaryColor }),
+    ...(titleFont !== undefined && { titleFont }),
+    ...(bodyFont !== undefined && { bodyFont }),
+    ...(overlayOpacity !== undefined && !isNaN(overlayOpacity) && { overlayOpacity }),
+    ...(maxTextSize !== undefined && !isNaN(maxTextSize) && { maxTextSize }),
   }
 
-  const data = AccountSchema.parse(rawData)
-  // Use explicitly passed workspaceId if provided (e.g. from workspace overview page)
-  const workspaceId = (formData.get('workspaceId') as string | null) || primaryWorkspaceId
-
-  const newAccount = await prisma.socialAccount.create({
+  await prisma.brand.update({
+    where: { id: parsedId },
     data: {
-      workspaceId,
-      platform: 'instagram',
-      username: data.username,
-      accessToken: data.accessToken,
-      platformId: data.platformId,
+      shortCode: shortCode ?? undefined,
+      language: language ?? undefined,
+      brandIdentity: brandIdentity as never,
     },
   })
 
-  await syncAccountProfile(newAccount.id)
+  if (language) {
+    const nauApiUrl = process.env.NAU_API_URL ?? 'http://9nau-api:3000'
+    const nauthenticityUrl = process.env.NAUTHENTICITY_URL ?? 'http://nauthenticity:3000'
+    const authSecret = process.env.AUTH_SECRET
+    const token = await getValidToken()
+    const brand = await prisma.brand.findUnique({
+      where: { id: parsedId },
+      select: { workspaceId: true },
+    })
+
+    await Promise.allSettled([
+      fetch(`${nauApiUrl}/workspaces/${brand?.workspaceId}/brands/${parsedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ language }),
+      }),
+      authSecret
+        ? import('@samuelaure/nau-auth').then(({ signServiceToken }) =>
+            signServiceToken({ secret: authSecret, iss: 'flownau', aud: 'nauthenticity' }).then(
+              (svcToken) =>
+                fetch(`${nauthenticityUrl}/api/v1/_service/brands/${parsedId}/settings`, {
+                  method: 'PATCH',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${svcToken}`,
+                  },
+                  body: JSON.stringify({ language }),
+                }),
+            ),
+          )
+        : Promise.resolve(),
+    ])
+  }
+
   revalidatePath('/dashboard')
 }
 
-export async function deleteAccount(id: string) {
+/** Save manually edited brand context (plain text). */
+export async function saveBrandContext(brandId: string, context: string) {
   await checkAuth()
-  const parsedId = IdSchema.parse(id)
-
-  await prisma.socialAccount.delete({
-    where: { id: parsedId },
-  })
-
-  revalidatePath('/dashboard/accounts')
+  const parsedId = IdSchema.parse(brandId)
+  await prisma.brand.update({ where: { id: parsedId }, data: { context } })
+  revalidatePath('/dashboard')
 }
 
-export async function updateAccount(id: string, formData: FormData) {
+/** Pull the latest brand context from nauthenticity and write it to Brand.context. */
+export async function syncBrandContextFromNauthenticity(
+  brandId: string,
+): Promise<{ content: string }> {
   await checkAuth()
-  const parsedId = IdSchema.parse(id)
+  const parsedId = IdSchema.parse(brandId)
+  const nauthenticityUrl = process.env.NAUTHENTICITY_URL ?? 'http://nauthenticity:3000'
+  const authSecret = process.env.AUTH_SECRET
+  if (!authSecret) throw new Error('AUTH_SECRET not configured')
 
-  const rawData = {
-    username: formData.get('username'),
-    platformId: formData.get('platformId'),
-    accessToken: formData.get('accessToken'),
-    directorPrompt: formData.get('directorPrompt'),
-    creationPrompt: formData.get('creationPrompt'),
-  }
-
-  const { username, platformId, accessToken, directorPrompt, creationPrompt } =
-    AccountUpdateSchema.parse(rawData)
-
-  const data: {
-    username: string
-    platformId: string
-    accessToken?: string
-    directorPrompt?: string
-    creationPrompt?: string
-  } = {
-    username,
-    platformId,
-    directorPrompt,
-    creationPrompt,
-  }
-
-  if (accessToken) {
-    data.accessToken = accessToken
-  }
-
-  await prisma.socialAccount.update({
-    where: { id: parsedId },
-    data,
+  const { signServiceToken } = await import('@samuelaure/nau-auth')
+  const svcToken = await signServiceToken({
+    secret: authSecret,
+    iss: 'flownau',
+    aud: 'nauthenticity',
   })
 
-  await syncAccountProfile(parsedId)
+  const res = await fetch(`${nauthenticityUrl}/api/v1/brands/${parsedId}/context`, {
+    headers: { Authorization: `Bearer ${svcToken}` },
+  })
+  if (!res.ok) throw new Error(`nauthenticity returned ${res.status}`)
 
-  revalidatePath('/dashboard/accounts')
-  revalidatePath(`/dashboard/accounts/${parsedId}`)
+  const data = await res.json()
+  const content: string | null = data.content ?? null
+  if (!content) throw new Error('No brand context available in nauthenticity yet.')
+
+  await prisma.brand.update({ where: { id: parsedId }, data: { context: content } })
+  revalidatePath('/dashboard')
+  return { content }
 }
 
-export async function moveAccountToWorkspace(accountId: string, targetWorkspaceId: string) {
+/** Move a brand to another workspace (updates both 9naŭ API and local record). */
+export async function moveBrandToWorkspace(brandId: string, targetWorkspaceId: string) {
   await checkAuth()
-  const parsedId = IdSchema.parse(accountId)
+  const parsedId = IdSchema.parse(brandId)
   const parsedWsId = IdSchema.parse(targetWorkspaceId)
 
-  // 1. Fetch current account state to check for linked Brand
-  const account = await prisma.socialAccount.findUnique({ where: { id: parsedId } })
-  if (!account) throw new Error('Account not found')
+  const token = await getValidToken()
+  const nauApiUrl = process.env.NAU_API_URL ?? 'http://9nau-api:3000'
 
-  // 2. If this account is linked to a 9naŭ Brand, move the Brand in 9naŭ-api first.
-  // This will trigger the structural sync to Nauthenticity.
-  if (account.brandId) {
-    const cookieStore = await import('next/headers').then((m) => m.cookies())
-    const token = cookieStore.get('nau_token')?.value
-    const nauApiUrl = process.env.NAU_API_URL ?? 'http://9nau-api:3000'
+  const brand = await prisma.brand.findUnique({ where: { id: parsedId } })
+  if (!brand) throw new Error('Brand not found')
 
-    if (token) {
-      const res = await fetch(
-        `${nauApiUrl}/workspaces/${account.workspaceId}/brands/${account.brandId}`,
-        {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ workspaceId: parsedWsId }),
-        },
-      )
-
-      if (!res.ok) {
-        const text = await res.text()
-        console.error(`Failed to move brand in 9naŭ-api: ${text}`)
-        // We continue anyway to at least update the local account,
-        // but ideally this should be atomic.
-      }
-    }
+  if (token) {
+    const res = await fetch(`${nauApiUrl}/workspaces/${brand.workspaceId}/brands/${parsedId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ workspaceId: parsedWsId }),
+    })
+    if (!res.ok) console.error(`Failed to move brand in 9naŭ-api: ${await res.text()}`)
   }
 
-  // 3. Update local SocialAccount workspaceId (flownaŭ domain)
-  await prisma.socialAccount.update({
+  await prisma.brand.update({
     where: { id: parsedId },
     data: { workspaceId: parsedWsId },
   })
@@ -210,59 +320,128 @@ export async function moveAccountToWorkspace(accountId: string, targetWorkspaceI
   revalidatePath('/dashboard')
 }
 
-export async function syncAccountProfile(id: string) {
+// ── Social Profile actions ─────────────────────────────────────────────────────
+
+/** Add a social profile (posting channel) to a brand. */
+export async function addSocialProfile(formData: FormData) {
+  const { workspaceId: primaryWorkspaceId } = await getUserPrimaryWorkspace()
+  const workspaceId = (formData.get('workspaceId') as string | null) || primaryWorkspaceId
+  const brandId = formData.get('brandId') as string | null
+  if (!brandId) throw new Error('brandId is required')
+
+  const data = SocialProfileSchema.parse({
+    username: formData.get('username'),
+    accessToken: formData.get('accessToken'),
+    platformId: formData.get('platformId'),
+  })
+
+  // Ensure local Brand record exists
+  await prisma.brand.upsert({
+    where: { id: brandId },
+    create: { id: brandId, workspaceId },
+    update: {},
+  })
+
+  const profile = await prisma.socialProfile.create({
+    data: {
+      brandId,
+      workspaceId,
+      platform: 'instagram',
+      username: data.username,
+      accessToken: data.accessToken || null,
+      platformId: data.platformId,
+    },
+  })
+
+  // Sync profile to nauthenticity so it's discoverable there
+  if (profile.username)
+    await syncToNauthenticity(profile.username, profile.profileImage, brandId, workspaceId)
+
+  await syncSocialProfile(profile.id)
+  revalidatePath('/dashboard')
+}
+
+/** @deprecated Use addSocialProfile */
+export const addAccount = addSocialProfile
+
+export async function deleteSocialProfile(id: string) {
+  await checkAuth()
+  await prisma.socialProfile.delete({ where: { id: IdSchema.parse(id) } })
+  revalidatePath('/dashboard')
+}
+
+/** @deprecated Use deleteSocialProfile */
+export const deleteAccount = deleteSocialProfile
+
+export async function updateSocialProfile(id: string, formData: FormData) {
+  await checkAuth()
+  const parsedId = IdSchema.parse(id)
+  const { username, platformId, accessToken } = SocialProfileUpdateSchema.parse({
+    username: formData.get('username'),
+    platformId: formData.get('platformId'),
+    accessToken: formData.get('accessToken'),
+  })
+
+  await prisma.socialProfile.update({
+    where: { id: parsedId },
+    data: { username, platformId, ...(accessToken ? { accessToken } : {}) },
+  })
+
+  await syncSocialProfile(parsedId)
+  revalidatePath('/dashboard')
+}
+
+export async function syncSocialProfile(id: string) {
   await checkAuth()
   const parsedId = IdSchema.parse(id)
 
-  const account = await prisma.socialAccount.findUnique({ where: { id: parsedId } })
-  if (!account || !account.username) return
+  const profile = await prisma.socialProfile.findUnique({ where: { id: parsedId } })
+  if (!profile || !profile.username) return
 
-  const result = await ApifyService.fetchProfile(account.username)
+  const result = await ApifyService.fetchProfile(profile.username)
 
   if (result.status === 'success') {
-    let finalProfileImage = account.profileImage
+    let finalProfileImage = profile.profileImage
 
     if (result.profileImage) {
-      const r2Url = await downloadAndUploadProfileImage(result.profileImage, account.username)
-      if (r2Url) {
-        finalProfileImage = r2Url
-      }
+      const r2Url = await downloadAndUploadProfileImage(result.profileImage, profile.username)
+      if (r2Url) finalProfileImage = r2Url
     }
 
-    await prisma.socialAccount.update({
+    await prisma.socialProfile.update({
       where: { id: parsedId },
       data: {
         profileImage: finalProfileImage,
-        platformId: result.id || account.platformId,
+        platformId: result.id || profile.platformId,
       },
     })
-    revalidatePath('/dashboard/accounts')
-    revalidatePath(`/dashboard/accounts/${parsedId}`)
+    revalidatePath('/dashboard')
   }
 }
 
-// --- ASSET ACTIONS ---
+/** @deprecated Use syncSocialProfile */
+export const syncAccountProfile = syncSocialProfile
+
+// ── Asset upload actions ───────────────────────────────────────────────────────
 
 export async function prepareUpload(
-  accountId: string,
+  brandId: string,
   filename: string,
   size: number,
   contentType: string,
   hash?: string,
 ) {
   await checkAuth()
-  const params = PrepareUploadSchema.parse({ accountId, filename, size, contentType, hash })
+  const params = PrepareUploadSchema.parse({ brandId, filename, size, contentType, hash })
 
-  const account = await prisma.socialAccount.findUnique({ where: { id: params.accountId } })
-  if (!account) throw new Error('Account not found')
+  const brand = await prisma.brand.findUnique({ where: { id: params.brandId } })
+  if (!brand) throw new Error('Brand not found')
 
   if (params.hash) {
     const existing = await prisma.asset.findFirst({
-      where: { accountId: params.accountId, hash: params.hash },
+      where: { brandId: params.brandId, hash: params.hash },
     })
-    if (existing) {
-      return { error: 'Duplicate file', existing }
-    }
+    if (existing) return { error: 'Duplicate file', existing }
   }
 
   let type: 'VID' | 'AUD' | 'IMG' = 'IMG'
@@ -271,23 +450,18 @@ export async function prepareUpload(
   else if (params.contentType.startsWith('image/')) type = 'IMG'
   else throw new Error('Unsupported file type')
 
-  let shortCode = account.shortCode
-  if (!shortCode && account.username) {
-    shortCode = account.username.substring(0, 2).toUpperCase()
-    await prisma.socialAccount.update({
-      where: { id: params.accountId },
-      data: { shortCode },
-    })
-  } else if (!shortCode) {
-    shortCode = 'XX'
+  let shortCode = brand.shortCode
+  if (!shortCode) {
+    shortCode = brand.name?.substring(0, 2).toUpperCase() ?? 'XX'
+    await prisma.brand.update({ where: { id: params.brandId }, data: { shortCode } })
   }
 
   const ext = filename.split('.').pop()?.toLowerCase() || ''
-  const systemFilename = await getNextSystemFilename(params.accountId, type, shortCode!, ext)
+  const systemFilename = await getNextSystemFilename(params.brandId, type, shortCode, ext)
+  const assetId = systemFilename.replace(`.${ext}`, '')
 
-  const folder = type === 'VID' ? 'videos' : type === 'AUD' ? 'audios' : 'images'
-  const projectFolder = account.username || account.id
-  const r2Key = `${projectFolder}/${folder}/${systemFilename}`
+  const assetFolder = assetTypeFromMime(params.contentType)
+  const r2Key = flownau.accountAsset(params.brandId, assetFolder, assetId, ext)
 
   const { uploadUrl: url } = await storage.presignUpload(r2Key, params.contentType, 600)
 
@@ -295,7 +469,7 @@ export async function prepareUpload(
 }
 
 export async function confirmUpload(
-  accountId: string,
+  brandId: string,
   assetData: {
     originalFilename: string
     systemFilename: string
@@ -307,13 +481,12 @@ export async function confirmUpload(
   },
 ) {
   await checkAuth()
-  const params = ConfirmUploadSchema.parse({ accountId, assetData })
-
+  const params = ConfirmUploadSchema.parse({ brandId, assetData })
   const publicUrl = storage.cdnUrl(params.assetData.r2Key)
 
   await prisma.asset.create({
     data: {
-      accountId: params.accountId,
+      brandId: params.brandId,
       originalFilename: params.assetData.originalFilename,
       systemFilename: params.assetData.systemFilename,
       r2Key: params.assetData.r2Key,
@@ -325,22 +498,28 @@ export async function confirmUpload(
     },
   })
 
-  revalidatePath(`/dashboard/accounts/${params.accountId}`)
+  revalidatePath('/dashboard')
+}
+
+export async function installDefaultTemplates(brandId: string): Promise<{ installed: number }> {
+  await checkAuth()
+  const { seedSystemTemplates, seedTemplatesForBrand } = await import('@/../prisma/seeds/templates')
+  await seedSystemTemplates(prisma)
+  await seedTemplatesForBrand(prisma, brandId)
+  const installed = await prisma.brandTemplateConfig.count({ where: { brandId, enabled: true } })
+  revalidatePath('/dashboard')
+  return { installed }
 }
 
 async function getNextSystemFilename(
-  accountId: string,
+  brandId: string,
   type: 'VID' | 'AUD' | 'IMG',
   shortCode: string,
   ext: string,
 ) {
   const prefix = `${shortCode}_${type}_`
-
   const lastAsset = await prisma.asset.findFirst({
-    where: {
-      accountId,
-      systemFilename: { startsWith: prefix },
-    },
+    where: { brandId, systemFilename: { startsWith: prefix } },
     orderBy: { systemFilename: 'desc' },
   })
 
@@ -348,9 +527,7 @@ async function getNextSystemFilename(
   if (lastAsset) {
     const parts = lastAsset.systemFilename.split('_')
     const numPart = parts.length > 2 ? parts[2].split('.')[0] : null
-    if (numPart && !isNaN(parseInt(numPart))) {
-      counter = parseInt(numPart) + 1
-    }
+    if (numPart && !isNaN(parseInt(numPart))) counter = parseInt(numPart) + 1
   }
 
   return `${prefix}${counter.toString().padStart(4, '0')}.${ext}`

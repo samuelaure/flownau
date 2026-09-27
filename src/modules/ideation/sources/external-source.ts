@@ -31,7 +31,7 @@ function normalizeLegacySource(source: LegacySource | IdeaSource): IdeaSource {
 }
 
 interface ExternalIdeaInput {
-  accountId: string
+  brandId: string
   text: string
   source: LegacySource | IdeaSource
   sourceRef?: string
@@ -43,15 +43,15 @@ interface ExternalIdeaInput {
  * Prevents duplicates by checking for similar ideaText within the last 7 days.
  */
 export async function ingestExternalIdea(params: ExternalIdeaInput) {
-  const { accountId, text, sourceRef, aiLinked = false } = params
+  const { brandId, text, sourceRef, aiLinked = false } = params
   const source = normalizeLegacySource(params.source)
 
   // Check for near-duplicates in last 7 days
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
 
-  const existingIdea = await prisma.contentIdea.findFirst({
+  const existingIdea = await prisma.post.findFirst({
     where: {
-      accountId,
+      brandId,
       ideaText: text,
       createdAt: { gte: sevenDaysAgo },
     },
@@ -59,33 +59,33 @@ export async function ingestExternalIdea(params: ExternalIdeaInput) {
 
   if (existingIdea) {
     logger.info(
-      `[ExternalSource] Duplicate idea skipped for account ${accountId}: "${text.slice(0, 50)}..."`,
+      `[ExternalSource] Duplicate idea skipped for account ${brandId}: "${text.slice(0, 50)}..."`,
     )
     return existingIdea
   }
 
   // AI-linked ideas always require human review regardless of source or autoApprove settings
-  const status = aiLinked ? 'PENDING' : source === 'captured' ? 'APPROVED' : 'PENDING'
+  const status = aiLinked
+    ? 'IDEA_PENDING'
+    : source === 'captured'
+      ? 'IDEA_APPROVED'
+      : 'IDEA_PENDING'
 
-  const provenance = await resolveProvenance(accountId)
+  const provenance = await resolveProvenance(brandId)
 
-  const idea = await prisma.contentIdea.create({
+  const idea = await prisma.post.create({
     data: {
-      accountId,
+      brandId,
       ideaText: text,
       source,
       priority: SOURCE_PRIORITY[source],
       sourceRef: sourceRef ?? null,
-      aiLinked,
       status,
-      brandPersonaId: provenance.brandPersonaId,
-      ideasFrameworkId: provenance.ideasFrameworkId,
-      contentPrinciplesId: provenance.contentPrinciplesId,
     },
   })
 
   logger.info(
-    `[ExternalSource] Ingested idea ${idea.id} for account ${accountId} (source: ${source}, priority: ${SOURCE_PRIORITY[source]})`,
+    `[ExternalSource] Ingested idea ${idea.id} for account ${brandId} (source: ${source}, priority: ${SOURCE_PRIORITY[source]})`,
   )
   return idea
 }
@@ -94,7 +94,7 @@ export async function ingestExternalIdea(params: ExternalIdeaInput) {
  * Bulk ingest external ideas with deduplication.
  */
 export async function ingestExternalIdeas(
-  accountId: string,
+  brandId: string,
   ideas: Array<{
     text: string
     source: LegacySource | IdeaSource
@@ -106,13 +106,13 @@ export async function ingestExternalIdeas(
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
 
   // Fetch recent idea texts for dedup
-  const recentIdeas = await prisma.contentIdea.findMany({
-    where: { accountId, createdAt: { gte: sevenDaysAgo } },
+  const recentIdeas = await prisma.post.findMany({
+    where: { brandId, createdAt: { gte: sevenDaysAgo } },
     select: { ideaText: true },
   })
   const recentTexts = new Set(recentIdeas.map((i) => i.ideaText))
 
-  const provenance = await resolveProvenance(accountId)
+  const provenance = await resolveProvenance(brandId)
 
   const createdIds: string[] = []
 
@@ -127,23 +127,19 @@ export async function ingestExternalIdeas(
 
     // AI-linked ideas always require human review — bypass autoApprove and captured auto-approve
     const status = isAiLinked
-      ? 'PENDING'
+      ? 'IDEA_PENDING'
       : autoApprove || source === 'captured'
-        ? 'APPROVED'
-        : 'PENDING'
+        ? 'IDEA_APPROVED'
+        : 'IDEA_PENDING'
 
-    const created = await prisma.contentIdea.create({
+    const created = await prisma.post.create({
       data: {
-        accountId,
+        brandId,
         ideaText: idea.text,
         source,
         priority: SOURCE_PRIORITY[source],
         sourceRef: idea.sourceRef ?? null,
-        aiLinked: isAiLinked,
         status,
-        brandPersonaId: provenance.brandPersonaId,
-        ideasFrameworkId: provenance.ideasFrameworkId,
-        contentPrinciplesId: provenance.contentPrinciplesId,
       },
     })
 
@@ -152,7 +148,7 @@ export async function ingestExternalIdeas(
   }
 
   logger.info(
-    `[ExternalSource] Bulk ingested ${createdIds.length}/${ideas.length} ideas for account ${accountId}`,
+    `[ExternalSource] Bulk ingested ${createdIds.length}/${ideas.length} ideas for account ${brandId}`,
   )
 
   const hasCaptured = ideas.some((i) => normalizeLegacySource(i.source) === 'captured')
@@ -161,11 +157,11 @@ export async function ingestExternalIdeas(
       `[ExternalSource] Captured idea detected. Triggering immediate composer generation.`,
     )
     // Fire and forget — non-blocking
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'
+    const flownauUrl = process.env.NEXT_PUBLIC_FLOWNAU_URL || 'http://localhost:3003'
     const cronSecret = process.env.CRON_SECRET
 
     // Trigger immediate composer generation with cron-secret auth
-    fetch(new URL('/api/cron/composer', appUrl).toString(), {
+    fetch(new URL('/api/cron/composer', flownauUrl).toString(), {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${cronSecret}`,

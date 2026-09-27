@@ -2,24 +2,31 @@ export const dynamic = 'force-dynamic'
 
 import { NextResponse } from 'next/server'
 import { prisma } from '@/modules/shared/prisma'
-import type { Prisma } from '@prisma/client'
-import { checkAccountAccess } from '@/modules/shared/actions'
+import type { Prisma } from '@/generated/prisma'
+import { checkBrandAccessForRoute } from '@/lib/auth'
 import { z } from 'zod'
 import { logError, logger } from '@/modules/shared/logger'
 import { checkRateLimit } from '@/modules/shared/rate-limit'
-import { compose } from '@/modules/composer/scene-composer'
-import { composeHeadTalk } from '@/modules/composer/head-talk-composer'
-import { selectAssetsForCreative, commitAssetUsage } from '@/modules/composer/asset-curator'
-import { compileTimeline } from '@/modules/composer/timeline-compiler'
+import { runDraftPipeline } from '@/modules/composer/draft-pipeline'
+import { getRecentDraftContext } from '@/modules/composer/recent-context.service'
 
 const ComposeRequestSchema = z.object({
   prompt: z.string().min(3),
-  accountId: z.string(),
+  brandId: z.string(),
   format: z
-    .enum(['reel', 'trial_reel', 'head_talk', 'carousel', 'static_post', 'story'])
+    .enum([
+      'reel',
+      'trial_reel',
+      'head_talk',
+      'trial_head_talk',
+      'carousel',
+      'static_post',
+      'story',
+    ])
     .default('reel'),
-  ideaId: z.string().optional(),
-  personaId: z.string().optional(),
+  postId: z.string().optional(),
+  templateId: z.string().optional(),
+  recomposeInstructions: z.string().optional(),
 })
 
 export async function POST(req: Request) {
@@ -34,104 +41,135 @@ export async function POST(req: Request) {
       )
     }
 
-    const { prompt, accountId, format, ideaId, personaId } = parsed.data
+    const {
+      prompt,
+      brandId,
+      format: requestedFormat,
+      postId,
+      templateId,
+      recomposeInstructions,
+    } = parsed.data
 
-    // Rate limit: 10 compose requests per minute per account
     const rateLimit = await checkRateLimit({
-      key: `rate:compose:${accountId}`,
+      key: `rate:compose:${brandId}`,
       maxRequests: 10,
       windowSeconds: 60,
     })
     if (!rateLimit.allowed) {
       return NextResponse.json(
         { error: 'Rate limit exceeded. Max 10 compose requests per minute.' },
-        {
-          status: 429,
-          headers: { 'X-RateLimit-Reset': String(rateLimit.resetAt) },
-        },
+        { status: 429, headers: { 'X-RateLimit-Reset': String(rateLimit.resetAt) } },
       )
     }
 
-    await checkAccountAccess(accountId)
+    const denied = await checkBrandAccessForRoute(brandId)
+    if (denied) return denied
 
-    // Fetch persona for auto-approve flags
-    const persona = personaId
-      ? await prisma.brandPersona.findUnique({ where: { id: personaId } })
-      : ((await prisma.brandPersona.findFirst({ where: { accountId, isDefault: true } })) ??
-        (await prisma.brandPersona.findFirst({ where: { accountId } })))
+    // ── Format resolution ─────────────────────────────────────────────────────
+    let format = requestedFormat
 
-    const isAutoApproveCompositions = persona?.autoApproveCompositions ?? false
-    const isAutoApprovePool = (persona as any)?.autoApprovePool ?? false
+    // ── Template resolution ───────────────────────────────────────────────────
+    let resolvedTemplateId: string | undefined = templateId
+    if (!resolvedTemplateId && format) {
+      const key = format === 'trial_reel' ? 'reel' : format
+      const configs = await prisma.brandTemplateConfig.findMany({
+        where: { brandId, enabled: true, template: { format: key } },
+        select: { template: { select: { id: true } } },
+      })
+      if (configs.length > 0) {
+        resolvedTemplateId = configs[Math.floor(Math.random() * configs.length)]!.template.id
+      }
+    }
+    if (!resolvedTemplateId && postId) {
+      resolvedTemplateId =
+        (await prisma.post.findUnique({ where: { id: postId }, select: { templateId: true } }))
+          ?.templateId ?? undefined
+    }
 
-    const finalStatus = isAutoApproveCompositions || isAutoApprovePool ? 'APPROVED' : 'DRAFT'
+    if (!resolvedTemplateId) {
+      return NextResponse.json({ error: 'No template found for this format' }, { status: 400 })
+    }
 
-    let newComposition
+    const autoApproveDraft =
+      (
+        await prisma.brandTemplateConfig.findUnique({
+          where: { brandId_templateId: { brandId, templateId: resolvedTemplateId } },
+          select: { autoApproveDraft: true },
+        })
+      )?.autoApproveDraft ?? false
 
-    if (format === 'head_talk') {
-      // Head Talk: AI generates script + caption + hashtags only. No video/image assets.
-      const result = await composeHeadTalk({ ideaText: prompt, accountId, personaId })
+    const draftStatus = autoApproveDraft ? 'DRAFT_APPROVED' : 'DRAFT_PENDING'
 
-      newComposition = await prisma.composition.create({
+    // ── Compose ───────────────────────────────────────────────────────────────
+    const recentContext = await getRecentDraftContext(brandId)
+
+    let currentDraft: { creative: Record<string, unknown>; caption: string } | null = null
+    if (postId) {
+      const existing = await prisma.post.findUnique({
+        where: { id: postId },
+        select: { creative: true, caption: true },
+      })
+      if (existing?.creative) {
+        currentDraft = {
+          creative: existing.creative as Record<string, unknown>,
+          caption: existing.caption ?? '',
+        }
+      }
+    }
+
+    const result = await runDraftPipeline({
+      ideaText: prompt,
+      brandId,
+      templateId: resolvedTemplateId,
+      recentContext,
+      currentDraft,
+      recomposeInstructions: recomposeInstructions ?? null,
+    })
+
+    const creativeData = result.creative as unknown as Prisma.InputJsonValue
+
+    let updatedPost
+    if (postId) {
+      const existingTrace = await prisma.post.findUnique({
+        where: { id: postId },
+        select: { llmTrace: true },
+      })
+      updatedPost = await prisma.post.update({
+        where: { id: postId },
         data: {
-          accountId,
-          format,
-          source: 'composed',
-          payload: { type: 'head_talk', script: result.script } as unknown as Prisma.InputJsonValue,
+          format: result.format,
+          creative: creativeData,
           caption: result.caption,
           hashtags: result.hashtags,
-          ideaId: ideaId ?? null,
-          status: finalStatus,
+          status: draftStatus,
+          templateId: resolvedTemplateId,
+          postSynthesis: result.postSynthesis || null,
+          llmTrace: {
+            ...((existingTrace?.llmTrace as object) ?? {}),
+            draftTrace: result.trace,
+          } as unknown as Prisma.InputJsonValue,
         },
       })
-
-      logger.info(`[HeadTalkCompose] Created script composition ${newComposition.id}`)
     } else {
-      // Standard scene-based compose pipeline
-      const { creative } = await compose({ ideaText: prompt, accountId, format, personaId })
-
-      const { sceneAssets, audioAsset } = await selectAssetsForCreative(creative, accountId, 30)
-
-      const brandStyle = {
-        primaryColor: '#6C63FF',
-        accentColor: '#FF6584',
-        fontFamily: 'sans-serif',
-      }
-
-      const { schema } = compileTimeline(creative, sceneAssets, audioAsset, brandStyle, format)
-
-      newComposition = await prisma.composition.create({
+      updatedPost = await prisma.post.create({
         data: {
-          accountId,
-          format,
-          source: 'composed',
-          creative: creative as unknown as Prisma.InputJsonValue,
-          payload: schema as unknown as Prisma.InputJsonValue,
-          caption: creative.caption,
-          hashtags: creative.hashtags,
-          ideaId: ideaId ?? null,
-          status: finalStatus,
+          brandId,
+          ideaText: prompt,
+          format: result.format,
+          creative: creativeData,
+          caption: result.caption,
+          hashtags: result.hashtags,
+          status: draftStatus,
+          source: 'manual',
+          templateId: resolvedTemplateId,
+          postSynthesis: result.postSynthesis || null,
+          llmTrace: { draftTrace: result.trace } as unknown as Prisma.InputJsonValue,
         },
       })
-
-      // Track asset usage
-      const usedAssetIds = [...sceneAssets.values()].map((a) => a.id)
-      if (audioAsset) usedAssetIds.push(audioAsset.id)
-      await commitAssetUsage(usedAssetIds)
-
-      logger.info(
-        `[DashboardCompose] Created composition ${newComposition.id} (${creative.scenes.length} scenes)`,
-      )
     }
 
-    // Mark idea as USED after successful compose
-    if (ideaId) {
-      await prisma.contentIdea.update({
-        where: { id: ideaId },
-        data: { status: 'USED' },
-      })
-    }
-
-    return NextResponse.json({ composition: newComposition }, { status: 200 })
+    logger.info({ postId: updatedPost.id, format: result.format }, '[COMPOSE] Composition complete')
+    return NextResponse.json({ post: updatedPost }, { status: 200 })
   } catch (error: unknown) {
     logError('AGENT_COMPOSE_ROUTE_ERROR', error)
     const message = error instanceof Error ? error.message : 'Unknown error'

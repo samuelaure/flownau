@@ -2,7 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { getAuthUser } from '@/lib/auth'
 import { prisma } from '@/modules/shared/prisma'
-import { Prisma } from '@prisma/client'
+import { Prisma } from '@/generated/prisma'
 import { renderAndUpload } from '@/modules/video/renderer'
 import { publishReel } from '@/modules/publisher/instagram-reels'
 import { decrypt } from '@/modules/shared/encryption'
@@ -17,17 +17,14 @@ export async function POST(req: Request) {
   try {
     const template = await prisma.template.findUnique({
       where: { id: templateId },
-      include: { account: true },
+      include: { brand: true },
     })
 
     if (!template) {
       return NextResponse.json({ error: 'Template not found' }, { status: 404 })
     }
 
-    let projectFolder = 'templates/global'
-    if (template.account) {
-      projectFolder = template.account.username || template.account.id
-    }
+    const accountId = template.brand?.id ?? 'global'
 
     const render = await prisma.render.create({
       data: {
@@ -37,14 +34,14 @@ export async function POST(req: Request) {
       },
     })
 
-    const r2Path = await renderAndUpload({
+    const videoUrl = await renderAndUpload({
       templateId: template.remotionId,
       inputProps: inputData,
       renderId: render.id,
-      projectFolder,
+      accountId,
     })
 
-    const fullUrl = `${process.env.R2_PUBLIC_URL}/${r2Path}`
+    const fullUrl = videoUrl
 
     await prisma.render.update({
       where: { id: render.id },
@@ -52,7 +49,7 @@ export async function POST(req: Request) {
     })
 
     if (publish && instagramAccountId) {
-      const account = await prisma.socialAccount.findUnique({ where: { id: instagramAccountId } })
+      const account = await prisma.socialProfile.findUnique({ where: { id: instagramAccountId } })
 
       if (account && account.accessToken && account.platformId) {
         const mediaResult = await publishReel({

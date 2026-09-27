@@ -1,5 +1,7 @@
+export const dynamic = 'force-dynamic'
+
 import { NextResponse } from 'next/server'
-import { validateServiceKey, unauthorizedResponse } from '@/modules/shared/nau-auth'
+import { validateServiceToken, unauthorizedResponse } from '@/modules/shared/nau-auth'
 import { prisma } from '@/modules/shared/prisma'
 
 /**
@@ -8,12 +10,12 @@ import { prisma } from '@/modules/shared/prisma'
  * Auth: NAU_SERVICE_KEY
  */
 export async function GET(req: Request) {
-  if (!validateServiceKey(req)) {
+  if (!(await validateServiceToken(req))) {
     return unauthorizedResponse()
   }
 
   try {
-    const accounts = await prisma.socialAccount.findMany({
+    const accounts = await prisma.socialProfile.findMany({
       select: {
         id: true,
         platform: true,
